@@ -93,6 +93,10 @@ OnTrack keeps one renewal token per user, so the Worker and this CLI share it. W
 - [Troubleshooting](https://unicorn.tuuhub.com/docs/ontrack/troubleshooting)
 - [Command reference](https://unicorn.tuuhub.com/docs/ontrack/reference)
 
+## Use it from code
+
+`import { OnTrackClient, OnTrackService, ontrackCatalog, signInToOnTrack } from "ontrack/core"` works in Node, Bun and Cloudflare Workers. `ontrackCatalog` lists every action with its input schema and a handler that takes an `OnTrackService`; `signInToOnTrack` signs in through Okta over plain HTTP. Downloads and submissions need a filesystem and stay in the CLI.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

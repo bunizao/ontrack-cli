@@ -6,6 +6,13 @@
   "bin": {
     "ontrack": "dist/cli.js"
   },
+  "exports": {
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist",
     "README.md",
@@ -43,8 +50,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "24.1.0",
     "typescript": "7.0.2",
-    "wrangler": "4.158.0",
-    "zod": "4.6.7"
+    "wrangler": "4.158.0"
   },
   "license": "MIT",
   "repository": {
@@ -52,9 +58,10 @@
     "url": "git+https://github.com/bunizao/ontrack-cli.git"
   },
   "dependencies": {
-    "@bunizao/cli-kit": "^0.10.0",
+    "@bunizao/cli-kit": "^0.11.0",
     "@opendocsg/pdf2md": "0.2.7",
     "@steipete/sweet-cookie": "0.4.0",
-    "okta-auth-cli": "0.3.0"
+    "okta-auth-cli": "0.3.0",
+    "zod": "4.6.7"
   }
 }
