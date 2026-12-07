@@ -1,31 +1,22 @@
-import { OktaSignInError, type Cookie, type Fetch, type Progress } from "okta-auth-cli";
+import { OktaSignInError, type Fetch, type Progress } from "okta-auth-cli";
 
 import { signInToOnTrack, type OktaCredentials, type HeldCookie, type OnTrackOktaSession } from "./okta-sign-in.js";
+import {
+  oktaRenewalDue,
+  readOktaState,
+  RENEW_BEFORE_REFRESH_EXPIRY_MS,
+  type OktaBlockCode,
+  type OktaState,
+} from "./okta-state.js";
+
+export { oktaRenewalDue, readOktaState, RENEW_BEFORE_REFRESH_EXPIRY_MS, type OktaBlockCode, type OktaState };
+
+const utf8Encoder = new TextEncoder();
 
 // When an unattended caller (the CLI renewing in the background, or a Worker) may
 // sign in through Okta again, and what it remembers between attempts.
 // Runtime-neutral, like okta-sign-in.ts. The caller stores OktaState wherever its
 // session lives, encrypted: it holds Okta's device token and session cookies.
-
-export interface OktaState {
-  /** SHA-256 of the credentials the fields below belong to. New credentials start over. */
-  readonly secrets: string;
-  /** A refusal no retry can fix, or too many transient failures. Nothing runs while set. */
-  readonly blocked?: OktaBlockCode;
-  readonly failures: number;
-  /** Milliseconds since the epoch. */
-  readonly next_attempt_at?: number;
-  readonly device_token?: string;
-  readonly okta_session?: Cookie[];
-}
-
-export type OktaBlockCode =
-  | "credentials_rejected"
-  | "passcode_rejected"
-  | "mfa_unsupported"
-  | "invalid_secret"
-  | "account_mismatch"
-  | "retries_exhausted";
 
 export type OktaAttempt =
   | { readonly outcome: "signed_in"; readonly state: OktaState; readonly session: OnTrackOktaSession }
@@ -50,8 +41,6 @@ export interface OktaAttemptOptions {
   readonly signal?: AbortSignal;
 }
 
-/** Re-sign in this long before the seven-day refresh cookie lapses. */
-export const RENEW_BEFORE_REFRESH_EXPIRY_MS = 48 * 60 * 60 * 1_000;
 // Okta accepts a TOTP code once: two attempts inside one 30-second window would
 // send the same code and read as a rejected passcode.
 export const MIN_ATTEMPT_INTERVAL_MS = 60 * 1_000;
@@ -64,12 +53,6 @@ export function oktaCredentialsFrom(env: Readonly<Record<string, string | undefi
   const password = env.OKTA_PASSWORD;
   const totpSecret = env.OKTA_TOTP_SECRET?.trim();
   return username && password && totpSecret ? { username, password, totpSecret } : null;
-}
-
-/** True when the refresh cookie is gone or has under 48 hours left. */
-export function oktaRenewalDue(refreshExpiresAt: Date | null | "missing", nowMs: number): boolean {
-  if (refreshExpiresAt === "missing") return true;
-  return refreshExpiresAt !== null && refreshExpiresAt.valueOf() - nowMs < RENEW_BEFORE_REFRESH_EXPIRY_MS;
 }
 
 /**
@@ -117,7 +100,7 @@ export class OktaAccountMismatch extends Error {
 // Only ever kept inside the encrypted session, so a plain SHA-256 is enough to
 // tell whether the credentials changed.
 async function credentialsDigest(credentials: OktaCredentials): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify([credentials.username, credentials.password, credentials.totpSecret]));
+  const bytes = utf8Encoder.encode(JSON.stringify([credentials.username, credentials.password, credentials.totpSecret]));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -162,31 +145,4 @@ function permanentCode(error: unknown): OktaBlockCode | null {
   // okta-auth throws TypeError for input it refuses before reaching Okta, such
   // as a TOTP secret that is not base32.
   return error instanceof TypeError ? "invalid_secret" : null;
-}
-
-/** Reads a stored OktaState back, or undefined when it is not one. */
-export function readOktaState(value: unknown): OktaState | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  const data = value as Record<string, unknown>;
-  if (typeof data.secrets !== "string" || typeof data.failures !== "number") return undefined;
-  const blocked = typeof data.blocked === "string" && BLOCK_CODES.has(data.blocked) ? data.blocked as OktaBlockCode : undefined;
-  const session = Array.isArray(data.okta_session) ? data.okta_session.filter(isCookie) : undefined;
-  return {
-    secrets: data.secrets,
-    failures: data.failures,
-    ...(blocked ? { blocked } : {}),
-    ...(typeof data.next_attempt_at === "number" ? { next_attempt_at: data.next_attempt_at } : {}),
-    ...(typeof data.device_token === "string" && data.device_token ? { device_token: data.device_token } : {}),
-    ...(session?.length ? { okta_session: session } : {}),
-  };
-}
-
-const BLOCK_CODES = new Set<string>(["credentials_rejected", "passcode_rejected", "mfa_unsupported", "invalid_secret", "account_mismatch", "retries_exhausted"]);
-
-function isCookie(value: unknown): value is Cookie {
-  if (typeof value !== "object" || value === null) return false;
-  const cookie = value as Record<string, unknown>;
-  return typeof cookie.name === "string" && typeof cookie.value === "string" && typeof cookie.domain === "string"
-    && typeof cookie.path === "string" && typeof cookie.secure === "boolean" && typeof cookie.httpOnly === "boolean"
-    && (cookie.expires === undefined || typeof cookie.expires === "number");
 }

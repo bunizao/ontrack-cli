@@ -2,13 +2,14 @@ import { spawn } from "node:child_process";
 
 import { CliError } from "./errors.js";
 import type { OktaCredentials } from "./okta-sign-in.js";
+import { OKTA_SETUP } from "./okta-state.js";
 
 // The Okta credentials live in okta-auth (`okta-auth setup`), not here. Its export
 // prints them only into a pipe, never to a terminal; this reads that pipe and
 // keeps nothing it prints out of errors.
 
 // npm's okta-auth-cli installs `okta-auth`; the Python package of the same name installs `okta`.
-export const OKTA_SETUP = "`okta-auth setup` (`okta setup` with the Python okta-auth-cli)";
+export { OKTA_SETUP };
 
 const EXPORT_ARGS = ["export", "--dangerously-print-password-and-totp-secret"];
 // A password manager may ask the user to approve the read.

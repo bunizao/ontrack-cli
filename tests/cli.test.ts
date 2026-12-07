@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { VERBS } from "@bunizao/cli-kit";
+import { createUi, VERBS, type Choice, type Ui } from "@bunizao/cli-kit";
 
+import { OnTrackApplication } from "../src/application.js";
 import { executeCli, type ChatSendConfirmation, type CliApplication } from "../src/cli-app.js";
 import { CliError } from "../src/errors.js";
+import { HttpClient } from "../src/http.js";
+import { OnTrackClient } from "../src/ontrack.js";
+import { ReadCache } from "../src/read-cache.js";
 import type { TaskSubmissionPlan } from "../src/submission.js";
+import { createClock } from "../src/time.js";
 
 interface Call {
   readonly name: keyof CliApplication;
@@ -304,4 +312,323 @@ export async function test_doctor_prints_its_report_and_exits_with_the_auth_code
   }
   const healthy = { site: { reachable: true }, auth: { cache_present: false }, live_session: { authenticated: true } };
   assert.equal((await executeCli(["doctor", "--json"], dependencies(app, { version: "1.0.0", doctor: async () => healthy }))).exitCode, 0);
+}
+
+export async function test_combined_short_output_flag_does_not_misroute_dispatch(): Promise<void> {
+  const { app, calls } = fakeApplication();
+  const explicit = await executeCli(["-yo", "tasks", "courses", "list", "--json"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(explicit.exitCode, 0, explicit.stderr);
+  assert.equal(explicit.output, "tasks");
+  assert.deepEqual(calls.map(({ name }) => name), ["projects"]);
+
+  calls.length = 0;
+  const implicit = await executeCli(["-yo", "tasks", "courses", "--json"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(implicit.exitCode, 0, implicit.stderr);
+  assert.equal(implicit.output, "tasks");
+  assert.deepEqual(calls.map(({ name }) => name), ["projects"]);
+
+  calls.length = 0;
+  const invalid = await executeCli(["-fo", "tasks", "courses", "list", "--json"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(invalid.exitCode, 2);
+  assert.equal(calls.length, 0);
+}
+
+export async function test_message_values_ending_in_o_never_bypass_dry_run_and_send_chat(): Promise<void> {
+  for (const argv of [
+    ["chats", "send", "7", "1.1", "--message", "-hello", "--dry-run", "--yes"],
+    ["chats", "send", "7", "1.1", "--message", "-foo", "--dry-run", "--yes"],
+    ["chats", "send", "7", "1.1", "--message=-yo", "--dry-run", "--yes"],
+    ["chats", "send", "7", "1.1", "--message=-h", "--dry-run", "--yes"],
+  ]) {
+    const { app, calls } = fakeApplication();
+    const result = await executeCli(argv, dependencies(app, { version: "1.0.0" }));
+    assert.equal(result.exitCode, 0, `${argv.join(" ")}: ${result.stderr}`);
+    assert.equal(result.output, undefined, `${argv.join(" ")} must not rewrite message into -o`);
+    assert.match(result.stderr, /Send a chat message/u);
+    assert.equal(calls.length, 0, `${argv.join(" ")} must make zero application calls`);
+  }
+
+  // Even when Commander rejects a bare `-yo` option value as an option missing an argument,
+  // our pre-parser must not split it into `-y -o` or execute chatSend.
+  const { app, calls } = fakeApplication();
+  const bareYo = await executeCli(
+    ["chats", "send", "7", "1.1", "--message", "-yo", "--dry-run", "--yes"],
+    dependencies(app, { version: "1.0.0" }),
+  );
+  assert.equal(bareYo.exitCode, 2);
+  assert.equal(bareYo.output, undefined);
+  assert.equal(calls.length, 0);
+}
+
+export async function test_mutating_commands_resolve_unit_codes_live(): Promise<void> {
+  const { app, calls } = fakeApplication();
+  const deps = dependencies(app, { version: "1.0.0" });
+  const mutatingInvocations: readonly (readonly string[])[] = [
+    ["tasks", "set", "FIT2004", "1.1", "working_on_it", "--yes"],
+    ["tasks", "submit", "FIT2004", "1.1", "--file", "report.pdf", "--yes"],
+    ["chats", "read", "FIT2004", "1.1", "--yes"],
+    ["chats", "mark-read", "FIT2004", "1.1", "--yes"],
+    ["chats", "send", "FIT2004", "1.1", "--message", "hi", "--yes"],
+  ];
+  for (const argv of mutatingInvocations) {
+    calls.length = 0;
+    const result = await executeCli(argv, deps);
+    assert.equal(result.exitCode, 0, `${argv.join(" ")}: ${result.stderr}`);
+    const resolveCall = calls.find((call) => call.name === "resolveProject");
+    assert.deepEqual(resolveCall?.args, ["FIT2004", { live: true }], `${argv.join(" ")} must resolve unit codes live`);
+  }
+
+  calls.length = 0;
+  const readResult = await executeCli(["tasks", "list", "FIT2004", "--json"], deps);
+  assert.equal(readResult.exitCode, 0, readResult.stderr);
+  const readResolve = calls.find((call) => call.name === "resolveProject");
+  assert.deepEqual(readResolve?.args, ["FIT2004"], "read commands may use cached project resolution");
+}
+
+export async function test_interactive_pickers_resolve_units_and_tasks_live_for_mutating_commands(): Promise<void> {
+  const makePromptUi = (seenChoices?: Array<{ message: string; choices: readonly Choice<unknown>[] }>): Ui => {
+    const base = createUi({ interactive: false });
+    return {
+      ...base,
+      interactive: true,
+      select: (async <T,>(message: string, choices: readonly Choice<T>[]): Promise<T> => {
+        seenChoices?.push({ message, choices });
+        return choices[0]!.value;
+      }) as Ui["select"],
+      text: async () => "report.pdf",
+    };
+  };
+
+  // 1. All 5 mutating commands prompt unit + task pickers with `{ live: true }`.
+  const { app: baseApp, calls } = fakeApplication();
+  const app: CliApplication = {
+    ...baseApp,
+    projects: async (options) => {
+      calls.push({ name: "projects", args: [options] });
+      return [{ id: 7, unit: { code: "FIT1045", name: "Programming" } }];
+    },
+    tasks: async (projectId, options) => {
+      calls.push({ name: "tasks", args: [projectId, options] });
+      return [{ task: "1.1", abbreviation: "1.1", name: "Intro", status: "working_on_it", status_label: "Working on it" }];
+    },
+  };
+  const mutatingPromptInvocations: readonly (readonly string[])[] = [
+    ["chats", "send", "--message", "hi", "--yes"],
+    ["chats", "read", "--yes"],
+    ["chats", "mark-read", "--yes"],
+    ["tasks", "set", "--yes"],
+    ["tasks", "submit", "--yes"],
+  ];
+  for (const argv of mutatingPromptInvocations) {
+    calls.length = 0;
+    const result = await executeCli(argv, dependencies(app, { version: "1.0.0", ui: makePromptUi(), interactive: true }));
+    assert.equal(result.exitCode, 0, `${argv.join(" ")}: ${result.stderr}`);
+    const projectsCall = calls.find((call) => call.name === "projects");
+    const taskCall = calls.find((call) => call.name === "tasks");
+    const resolveCalls = calls.filter((call) => call.name === "resolveProject");
+    assert.deepEqual(projectsCall?.args, [{ includeInactive: false, live: true }], `${argv.join(" ")} unit picker must load live projects`);
+    assert.deepEqual(taskCall?.args, [7, { statuses: [], live: true }], `${argv.join(" ")} task picker must load live tasks`);
+    for (const resolveCall of resolveCalls) {
+      assert.equal((resolveCall.args[1] as { live?: boolean } | undefined)?.live, true, `${argv.join(" ")} must resolve unit live`);
+    }
+  }
+
+  // Non-mutating interactive task picker continues to allow cached reads.
+  calls.length = 0;
+  const readPrompt = await executeCli(
+    ["tasks", "show", "FIT2004", "--json"],
+    dependencies(app, { version: "1.0.0", ui: makePromptUi(), interactive: true }),
+  );
+  assert.equal(readPrompt.exitCode, 0, readPrompt.stderr);
+  assert.deepEqual(calls.find((call) => call.name === "resolveProject")?.args, ["FIT2004"]);
+  assert.deepEqual(calls.find((call) => call.name === "tasks")?.args, [7, { statuses: [] }]);
+
+  // 2. Real OnTrackApplication + stale ReadCache: interactive `chats send FIT2004` must NOT show tasks
+  // from stale cached semester project 202 when live upstream moved FIT2004 to project 303.
+  const cacheDir = await mkdtemp(join(tmpdir(), "ontrack-cli-live-picker-"));
+  const cache = new ReadCache({ cacheDir });
+  const baseUrl = "https://school.example.edu";
+  const username = "student";
+  const postedUrls: string[] = [];
+  try {
+    await cache.setProjects(baseUrl, username, false, [{
+      id: 202,
+      unit: { id: 20, code: "FIT2004", name: "Algorithms S1", my_role: "Student", start_date: null, end_date: null, active: true, allow_flexible_dates: null },
+      target_grade: null,
+      portfolio_available: null,
+      user_id: null,
+      unit_id: 20,
+    }]);
+    await cache.setProject(baseUrl, username, 202, {
+      id: 202,
+      unit: { id: 20, code: "FIT2004", name: "Algorithms S1", my_role: "Student", start_date: null, end_date: null, active: true, allow_flexible_dates: null },
+      target_grade: null,
+      submitted_grade: null,
+      compile_portfolio: null,
+      portfolio_available: null,
+      uses_draft_learning_summary: null,
+      flexible_dates: false,
+      special_consideration_days: 0,
+      tasks: [{
+        id: 1001,
+        task_definition_id: 77,
+        status: "working_on_it",
+        due_date: null,
+        target_due_date: null,
+        target_start_date: null,
+        submission_date: null,
+        completion_date: null,
+        moved_to_discuss_at: null,
+        discuss_timeout_expiry_at: null,
+        extensions: 0,
+        times_assessed: 0,
+        grade: null,
+        quality_pts: null,
+        include_in_portfolio: null,
+        num_new_comments: 0,
+      }],
+    });
+    await cache.setUnit(baseUrl, username, {
+      id: 20,
+      code: "FIT2004",
+      name: "Algorithms S1",
+      my_role: "Student",
+      start_date: null,
+      end_date: null,
+      active: true,
+      allow_flexible_dates: null,
+      description: null,
+      grade_definitions: [],
+      task_definitions: [{
+        id: 77,
+        abbreviation: "1.1P",
+        name: "Old Semester Task",
+        description: null,
+        target_grade: null,
+        start_date: null,
+        target_date: null,
+        due_date: null,
+        is_graded: null,
+        max_quality_pts: null,
+        has_task_sheet: false,
+        has_task_resources: false,
+        upload_requirements: [],
+        grade_due_dates: {},
+        grade_start_dates: {},
+      }],
+    });
+
+    const http = new HttpClient({
+      baseUrl,
+      credentials: { username, accessToken: "secret" },
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        if (url.pathname === "/api/projects") {
+          return Response.json([{ id: 303, unit: { id: 30, code: "FIT2004", name: "Algorithms S2", active: true } }]);
+        }
+        if (url.pathname === "/api/projects/303") {
+          return Response.json({
+            id: 303,
+            unit: { id: 30, code: "FIT2004", name: "Algorithms S2", active: true },
+            tasks: [{ id: 2002, task_definition_id: 88, status: "working_on_it" }],
+          });
+        }
+        if (url.pathname === "/api/units/30") {
+          return Response.json({
+            id: 30,
+            code: "FIT2004",
+            name: "Algorithms S2",
+            task_definitions: [{ id: 88, abbreviation: "2.1P", name: "Live Semester Task" }],
+          });
+        }
+        if (request.method === "POST" && url.pathname === "/api/projects/303/task_def_id/88/comments") {
+          postedUrls.push(url.pathname);
+          return Response.json({
+            id: 500,
+            comment: "hi",
+            has_attachment: false,
+            type: "text",
+            is_new: false,
+            reply_to_id: null,
+            author: { id: 1, first_name: "Ada", last_name: "Student", email: "student@example.edu" },
+            recipient: { id: 2, first_name: "Grace", last_name: "Tutor", email: "tutor@example.edu" },
+            created_at: "2026-07-28T04:00:00Z",
+            recipient_read_time: null,
+          });
+        }
+        return Response.json({ error: `unexpected ${request.method} ${url.pathname}` }, { status: 404 });
+      },
+    });
+    const realApp = new OnTrackApplication(
+      { current: { baseUrl, username } },
+      new OnTrackClient(http),
+      createClock("2026-07-28T04:00:00Z"),
+      undefined,
+      { cache },
+    );
+    const seenChoices: Array<{ message: string; choices: readonly Choice<unknown>[] }> = [];
+    const liveSend = await executeCli(
+      ["chats", "send", "FIT2004", "--message", "hi", "--yes", "--json"],
+      dependencies(realApp, { version: "1.0.0", ui: makePromptUi(seenChoices), interactive: true }),
+    );
+    assert.equal(liveSend.exitCode, 0, liveSend.stderr);
+    assert.equal(seenChoices.length, 1);
+    assert.equal(seenChoices[0]!.message, "Which task?");
+    assert.deepEqual(
+      seenChoices[0]!.choices.map((choice) => choice.value),
+      ["2.1P"],
+      "interactive task picker for mutating command must show tasks from live project 303, never stale cached project 202",
+    );
+    assert.deepEqual(postedUrls, ["/api/projects/303/task_def_id/88/comments"]);
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+}
+
+export async function test_interactive_task_picker_pins_resolved_project_id_for_command_execution(): Promise<void> {
+  const cases: readonly { readonly argv: readonly string[]; readonly targetCall: keyof CliApplication }[] = [
+    { argv: ["chats", "send", "FIT2004", "--message", "hi", "--yes"], targetCall: "prepareChatSend" },
+    { argv: ["chats", "read", "FIT2004", "--yes"], targetCall: "chats" },
+    { argv: ["chats", "mark-read", "FIT2004", "--yes"], targetCall: "chatMarkRead" },
+    { argv: ["tasks", "set", "FIT2004", "--yes"], targetCall: "taskState" },
+    { argv: ["tasks", "submit", "FIT2004", "--yes"], targetCall: "prepareTaskSubmission" },
+  ];
+
+  for (const { argv, targetCall } of cases) {
+    let resolvedId = 202;
+    const { app: baseApp, calls } = fakeApplication();
+    const app: CliApplication = {
+      ...baseApp,
+      resolveProject: async (reference, options) => {
+        calls.push({ name: "resolveProject", args: options ? [reference, options] : [reference] });
+        return resolvedId;
+      },
+      tasks: async (projectId, options) => {
+        calls.push({ name: "tasks", args: [projectId, options] });
+        return [{ task: "1.1", abbreviation: "1.1", name: "Task in 202", status: "working_on_it", status_label: "Working on it" }];
+      },
+    };
+    const baseUi = createUi({ interactive: false });
+    const ui: Ui = {
+      ...baseUi,
+      interactive: true,
+      select: (async <T,>(message: string, choices: readonly Choice<T>[]): Promise<T> => {
+        if (message === "Which task?") {
+          // Simulate upstream enrollment changing FIT2004 from project 202 -> 303 while picker is open.
+          resolvedId = 303;
+        }
+        return choices[0]!.value;
+      }) as Ui["select"],
+      text: async () => "report.pdf",
+    };
+
+    const result = await executeCli(argv, dependencies(app, { version: "1.0.0", ui, interactive: true }));
+    assert.equal(result.exitCode, 0, `${argv.join(" ")}: ${result.stderr}`);
+    const resolveCalls = calls.filter((call) => call.name === "resolveProject");
+    assert.equal(resolveCalls.length, 1, `${argv.join(" ")} must resolve FIT2004 once and pin it across command execution`);
+    assert.deepEqual(resolveCalls[0]?.args, ["FIT2004", { live: true }]);
+    const mutationCall = calls.find((call) => call.name === targetCall);
+    assert.equal(mutationCall?.args[0], 202, `${argv.join(" ")} must target pinned project 202, never re-resolved 303`);
+  }
 }
