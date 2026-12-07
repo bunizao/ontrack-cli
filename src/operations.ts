@@ -13,9 +13,13 @@ const unit = z.string().min(1).describe("A unit code or name as `units` shows it
 const task = z.string().min(1).describe("A task abbreviation as `tasks` shows it (e.g. 1.1P), or a task definition ID.");
 
 /** A project ID as typed, or the one project whose unit code or name matches. */
-export async function projectId(service: OnTrackService, reference: string): Promise<number> {
+export async function projectId(
+  service: OnTrackService,
+  reference: string,
+  options?: { readonly live?: boolean },
+): Promise<number> {
   const trimmed = reference.trim();
-  return /^\d+$/u.test(trimmed) ? Number(trimmed) : service.resolveProject(trimmed);
+  return /^\d+$/u.test(trimmed) ? Number(trimmed) : service.resolveProject(trimmed, options);
 }
 
 type Kind = "read" | "repeatable" | "write";
@@ -128,7 +132,7 @@ export const ONTRACK_OPERATIONS: readonly Operation<OnTrackService>[] = [
     args: ["unit", "task"],
     kind: "repeatable",
     input: z.object({ unit, task }),
-    run: async (service, input) => service.chats(await projectId(service, input.unit), { task: input.task }),
+    run: async (service, input) => service.chats(await projectId(service, input.unit, { live: true }), { task: input.task }),
   }),
   operation({
     name: "send_chat",
@@ -139,7 +143,7 @@ export const ONTRACK_OPERATIONS: readonly Operation<OnTrackService>[] = [
     args: ["unit", "task"],
     kind: "write",
     input: z.object({ unit, task, message: z.string().trim().min(1).describe("The comment text.") }),
-    run: async (service, input) => service.chatSend(await service.prepareChatSend(await projectId(service, input.unit), input.task, input.message)),
+    run: async (service, input) => service.chatSend(await service.prepareChatSend(await projectId(service, input.unit, { live: true }), input.task, input.message)),
   }),
   operation({
     name: "set_task_status",
@@ -150,7 +154,7 @@ export const ONTRACK_OPERATIONS: readonly Operation<OnTrackService>[] = [
     args: ["unit", "task", "state"],
     kind: "repeatable",
     input: z.object({ unit, task, state: z.enum(writableTaskStates).describe("The new status.") }),
-    run: async (service, input) => service.taskState(await projectId(service, input.unit), input.task, input.state),
+    run: async (service, input) => service.taskState(await projectId(service, input.unit, { live: true }), input.task, input.state),
   }),
   operation({
     name: "roles",
