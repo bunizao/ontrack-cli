@@ -205,6 +205,42 @@ export async function test_http_download_rejects_inconsistent_ranges(): Promise<
   );
 }
 
+export async function test_http_download_pipelines_multi_chunk_ranges_concurrently(): Promise<void> {
+  const payload = Uint8Array.from({ length: 18 }, (_, index) => index + 1);
+  let active = 0;
+  let peakActive = 0;
+  const client = new HttpClient({
+    baseUrl: "https://ontrack.example.edu",
+    credentials: { username: "student", accessToken: "secret-token" },
+    fetch: async (input, init) => {
+      const rangeHeader = new Request(input, init).headers.get("Range");
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active -= 1;
+      if (!rangeHeader) {
+        return new Response(payload.subarray(0, 3), {
+          status: 206,
+          headers: { "Content-Range": `bytes 0-2/${payload.length}`, "Content-Type": "application/zip" },
+        });
+      }
+      const match = /^bytes=(\d+)-(\d*)$/u.exec(rangeHeader);
+      assert.ok(match, `unexpected Range header: ${rangeHeader}`);
+      const start = Number(match[1]);
+      const requestedEnd = match[2] ? Number(match[2]) : payload.length - 1;
+      const end = Math.min(start + 2, requestedEnd, payload.length - 1);
+      return new Response(payload.subarray(start, end + 1), {
+        status: 206,
+        headers: { "Content-Range": `bytes ${start}-${end}/${payload.length}` },
+      });
+    },
+  });
+
+  const downloaded = await client.downloadFile("api/large-archive");
+  assert.deepEqual([...downloaded.bytes], [...payload]);
+  assert.ok(peakActive >= 2, `expected concurrent range pipelining, saw peak concurrency ${peakActive}`);
+}
+
 export async function test_http_download_refreshes_once_after_419(): Promise<void> {
   const tokens: string[] = [];
   const client = new HttpClient({

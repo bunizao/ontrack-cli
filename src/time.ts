@@ -24,12 +24,13 @@ export class CivilDate {
   }
 
   addDays(days: number): CivilDate {
-    const [year, month, day] = this.#value.split("-").map(Number);
-    const value = new Date(0);
-    value.setUTCHours(0, 0, 0, 0);
-    value.setUTCFullYear(year ?? 0, (month ?? 0) - 1, day);
-    value.setUTCDate(value.getUTCDate() + days);
-    return CivilDate.parse(value.toISOString().slice(0, 10));
+    if (days === 0) return this;
+    const ms = this.#ordinal + days * 86_400_000;
+    const value = new Date(ms);
+    const year = String(value.getUTCFullYear()).padStart(4, "0");
+    const month = String(value.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(value.getUTCDate()).padStart(2, "0");
+    return new CivilDate(`${year}-${month}-${day}`, ms);
   }
 
   toString(): string {
