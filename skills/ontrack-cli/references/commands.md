@@ -18,7 +18,7 @@ Generated from `ontrack commands --json` for version 0.6.0-beta.2.
 | `ontrack tasks` | Tasks in a unit: list, read, submit, set state |  |  | no |
 | `ontrack tasks list` | List tasks | <unit> | --status <status...> | no |
 | `ontrack tasks show` | Show one task | <unit> <task> |  | no |
-| `ontrack tasks read` | Print a task sheet as Markdown | <unit> <task> |  | no |
+| `ontrack tasks read` | Print a task sheet as Markdown | <unit> <task> | --outline<br>--section <query><br>--pages <range> | no |
 | `ontrack tasks get` | Download a task sheet or resources | <unit> <task> | --resources<br>--dest <path><br>--force | no |
 | `ontrack tasks set` | Change task workflow state | <unit> <task> <state> |  | yes |
 | `ontrack tasks submit` | Submit task files | <unit> <task> | --file <path...><br>--type <type><br>--comment <text><br>--accept-tii-eula | yes |

@@ -2,6 +2,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 import { OnTrackService, type SessionState } from "../application-core.js";
 import { decodeUnit, encodeUnit } from "../cache-codec.js";
+import { splitAndCleanPages } from "../markdown-slice.js";
 import type { OnTrackClient } from "../ontrack.js";
 import type { Clock } from "../time.js";
 import type { Project, ProjectSummary, TaskComment, Unit } from "../types.js";
@@ -39,6 +40,9 @@ export type WaitUntil = (promise: Promise<unknown>) => void;
 
 export interface CachedWorkerSheet {
   readonly content: CallToolResult["content"];
+  readonly markdown?: string | undefined;
+  readonly pageTexts?: readonly string[] | undefined;
+  readonly paginated?: boolean | undefined;
   readonly verifiedProjects: readonly number[];
 }
 
@@ -250,11 +254,33 @@ export class WorkerReadCache {
       if (!response?.ok) return undefined;
       const parsed = await response.json() as {
         readonly content?: unknown;
+        readonly markdown?: unknown;
+        readonly pageTexts?: unknown;
+        readonly paginated?: unknown;
         readonly verifiedProjects?: unknown;
       };
       if (!Array.isArray(parsed?.content) || this.namespaceGeneration(namespace) !== gen) return undefined;
+      let content = parsed.content as CallToolResult["content"];
+      let markdown = typeof parsed.markdown === "string" ? parsed.markdown : undefined;
+      let pageTexts = Array.isArray(parsed.pageTexts)
+        ? parsed.pageTexts.filter((value): value is string => typeof value === "string")
+        : undefined;
+      let paginated = typeof parsed.paginated === "boolean" ? parsed.paginated : undefined;
+      // Lazily clean legacy pre-cleaned edge cache entries lacking `markdown` / `pageTexts`.
+      if (markdown === undefined && content[0]?.type === "text" && typeof content[0].text === "string") {
+        const split = splitAndCleanPages(content[0].text);
+        if (split.markdown) {
+          markdown = split.markdown;
+          pageTexts = split.hasPageBoundaries ? [...split.pageTexts] : undefined;
+          paginated = split.hasPageBoundaries ? true : undefined;
+          content = [{ type: "text", text: split.markdown }, ...content.slice(1)];
+        }
+      }
       const entry: CachedWorkerSheet = {
-        content: parsed.content as CallToolResult["content"],
+        content,
+        ...(markdown !== undefined ? { markdown } : {}),
+        ...(pageTexts && pageTexts.length > 0 ? { pageTexts } : {}),
+        ...(paginated !== undefined ? { paginated } : {}),
         verifiedProjects: Array.isArray(parsed.verifiedProjects)
           ? parsed.verifiedProjects.filter((value): value is number => typeof value === "number")
           : [],
@@ -280,6 +306,9 @@ export class WorkerReadCache {
     const now = this.#now();
     const deduped: CachedWorkerSheet = {
       content: entry.content,
+      ...(entry.markdown !== undefined ? { markdown: entry.markdown } : {}),
+      ...(entry.pageTexts?.length ? { pageTexts: entry.pageTexts } : {}),
+      ...(entry.paginated !== undefined ? { paginated: entry.paginated } : {}),
       verifiedProjects: [...new Set(entry.verifiedProjects)],
     };
     putBounded(this.#sheets, `${namespace}:${unitId}:${taskDefinitionId}`, {

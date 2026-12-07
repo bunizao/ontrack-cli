@@ -25,7 +25,9 @@ import {
 
 import type { ChatSendConfirmation } from "./application-core.js";
 import { CliError } from "./errors.js";
+import type { TaskReadSliceOptions } from "./markdown-slice.js";
 import { assertSupportedRuntime } from "./runtime.js";
+import { compactCliValue } from "./serialize.js";
 import { submissionType, submissionTypes, type TaskSubmissionOptions, type TaskSubmissionPlan } from "./submission.js";
 import { STATUS_TONES, writableTaskState, writableTaskStates, type WritableTaskState } from "./status.js";
 import { ONTRACK_TAGLINE, ONTRACK_WORDMARK } from "./wordmark.js";
@@ -44,7 +46,7 @@ export interface CliApplication {
   resourcesDownload(projectId: number, options: DownloadOptions): Promise<unknown>;
   taskSheetDownload(projectId: number, task: string, options: DownloadOptions): Promise<unknown>;
   taskResourcesDownload(projectId: number, task: string, options: DownloadOptions): Promise<unknown>;
-  taskRead(projectId: number, task: string): Promise<unknown>;
+  taskRead(projectId: number, task: string, options?: TaskReadSliceOptions): Promise<unknown>;
   taskState(projectId: number, task: string, state: WritableTaskState): Promise<unknown>;
   prepareTaskSubmission(projectId: number, task: string, options: TaskSubmissionOptions): Promise<TaskSubmissionPlan>;
   submitTask(plan: TaskSubmissionPlan): Promise<unknown>;
@@ -132,6 +134,8 @@ interface InvocationResult {
   readonly columns?: readonly [string, string][];
   /** Overrides the success exit code; the output is still printed. */
   readonly exitCode?: number;
+  /** Emits compact single-line JSON when format is json. */
+  readonly compactJson?: boolean;
 }
 
 interface GlobalOptions {
@@ -143,12 +147,13 @@ interface GlobalOptions {
   readonly output?: string;
   readonly yes?: boolean;
   readonly dryRun?: boolean;
+  readonly compact?: boolean;
 }
 
 const taskNounSpec: NounSpec = {
   name: "tasks",
   verbs: ["list", "show", "read", "get", "set", "submit"],
-  valueFlags: ["--status"],
+  valueFlags: ["--status", "--section", "--pages"],
   defaultByArity: { 0: "list", 1: "list", 2: "show" },
 };
 
@@ -223,6 +228,7 @@ const secretKeys = new Set([
 const SINGLE_VALUE_FLAGS = new Set([
   "--fields", "-o", "--output",
   "--username", "--dest", "--type", "--comment", "--message",
+  "--section", "--pages",
 ]);
 const VARIADIC_VALUE_FLAGS = new Set(["--status", "--file"]);
 
@@ -645,17 +651,33 @@ export async function executeCli(argv: readonly string[], dependencies: Dependen
       });
     }
     if (!verb || verb === "read") {
-      tasks.command("read <unit> <task>").description("Print a task sheet as Markdown").action(async (unit, task) => {
-        const reference = nonEmpty(task, "task");
-        if (!unit.trim()) throw new CliError("usage", "unit must be a project ID or a unit code or name as shown by `ontrack units`");
-        const app = await application();
-        const value = await withSpinner(ui, `Reading task sheet ${reference}...`, async () =>
-          app.taskRead(await resolveUnit(unit, () => Promise.resolve(app)), reference));
-        const markdown = typeof value === "object" && value !== null && "markdown" in value
-          ? String((value as { readonly markdown: unknown }).markdown)
-          : String(value);
-        setResult({ markdown });
-      });
+      tasks.command("read <unit> <task>").description("Print a task sheet as Markdown")
+        .option("--outline", "Print section headings and sizes only")
+        .option("--section <query>", "Print only matching section(s)")
+        .option("--pages <range>", "Print only a page number or range (e.g. 1-3)")
+        .action(async (unit, task, options: { outline?: boolean; section?: string; pages?: string }) => {
+          const reference = nonEmpty(task, "task");
+          const section = options.section === undefined ? undefined : nonEmpty(options.section, "section");
+          const pages = options.pages === undefined ? undefined : nonEmpty(options.pages, "pages");
+          if (options.outline && (section || pages)) {
+            throw new CliError("usage", "--outline cannot be combined with --section or --pages.");
+          }
+          if (!unit.trim()) throw new CliError("usage", "unit must be a project ID or a unit code or name as shown by `ontrack units`");
+          const sliceOptions: TaskReadSliceOptions | undefined = options.outline || section || pages
+            ? {
+              ...(options.outline ? { outline: true } : {}),
+              ...(section ? { section } : {}),
+              ...(pages ? { pages } : {}),
+            }
+            : undefined;
+          const app = await application();
+          const value = await withSpinner(ui, `Reading task sheet ${reference}...`, async () =>
+            app.taskRead(await resolveUnit(unit, () => Promise.resolve(app)), reference, sliceOptions));
+          const markdown = typeof value === "object" && value !== null && "markdown" in value
+            ? String((value as { readonly markdown: unknown }).markdown)
+            : String(value);
+          setResult({ markdown });
+        });
     }
     if (!verb || verb === "get") {
       tasks.command("get <unit> <task>").description("Download a task sheet or resources")
@@ -800,7 +822,7 @@ export async function executeCli(argv: readonly string[], dependencies: Dependen
 
   const registerAgentCommands = (program: ReturnType<typeof createProgram>): void => {
     program.command("commands").description("Describe the complete command tree").action(() => {
-      setResult({ value: commandsJson(program) });
+      setResult({ value: commandsJson(program), compactJson: true });
     });
     const skills = program.command("skills").description("Generate the agent skill");
     skills.command("generate").description("Write the skill folder and plugin files into the current directory").action(async () => {
@@ -818,6 +840,7 @@ export async function executeCli(argv: readonly string[], dependencies: Dependen
       description: ONTRACK_TAGLINE,
     });
     program.option("--fresh", "Bypass local read caches");
+    program.option("--compact", "Emit compact JSON without null/false defaults");
     program.configureOutput({
       writeOut: (text) => { stdout += text; },
       writeErr: (text) => { stderr += text; },
@@ -882,8 +905,12 @@ export async function executeCli(argv: readonly string[], dependencies: Dependen
       // against the Python implementation it replaced, formatting included.
       // Colour rides on the table alone: a file, a pipe or --json never carries escape codes.
       const theme = format === "table" && !options.output && dependencies.stdoutColor && options.color !== false ? createTheme(true) : undefined;
-      stdout += render(sanitized(result.value), {
+      const safeValue = sanitized(result.value);
+      const renderedValue = options.compact ? compactCliValue(safeValue, ranCommand) : safeValue;
+      const compactJson = format === "json" && (options.compact === true || result.compactJson === true);
+      stdout += render(renderedValue, {
         format,
+        ...(compactJson ? { pretty: false } : {}),
         ...(selectedFields ? { fields: selectedFields } : {}),
         ...(!selectedFields && (result.columns ?? TABLE_COLUMNS[ranCommand]) ? { columns: result.columns ?? TABLE_COLUMNS[ranCommand] } : {}),
         ...(dependencies.stdoutColumns ? { width: dependencies.stdoutColumns } : {}),
