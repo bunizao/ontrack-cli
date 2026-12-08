@@ -3,9 +3,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { OnTrackService } from "../src/application-core.js";
 import { diagnoseAuth } from "../src/doctor.js";
 import { CliError } from "../src/errors.js";
+import { HttpClient } from "../src/http.js";
+import { OnTrackClient } from "../src/ontrack.js";
 import { writeSessionCache } from "../src/session-cache.js";
+import { createClock } from "../src/time.js";
 
 export async function test_doctor_reports_encryption_and_renewal_without_credentials(): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "ontrack-doctor-"));
@@ -66,4 +70,75 @@ export async function test_doctor_points_okta_sessions_at_renewal_or_okta_sign_i
     await writeSessionCache(sessionFile, { ...session, okta: { secrets: "a".repeat(64), failures: 0, blocked: "passcode_rejected" } }, key);
     assert.match(String((await diagnose()).recovery), /passcode_rejected.*auth login --okta/u);
   } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+export async function test_doctor_runs_independent_checks_concurrently(): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "ontrack-doctor-par-"));
+  let active = 0;
+  let peak = 0;
+  const track = async <T>(result: T): Promise<T> => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    active -= 1;
+    return result;
+  };
+  try {
+    const report = await diagnoseAuth({
+      baseUrl: "https://school.example.edu",
+      sessionFile: join(directory, "missing.json"),
+      env: {},
+      nodeVersion: "24.0.0",
+      findBrowser: () => track({ path: "/test/chrome", name: "Test Chrome" }),
+      fetch: () => track(Response.json({ method: "saml" })),
+      liveCheck: () => track({ projects: 1, unit_roles: 0 }),
+      cookieProbe: () => track({ profiles: 1, warnings: [] }),
+    });
+    assert.equal((report.site as { reachable: boolean }).reachable, true);
+    assert.ok(peak >= 3, `expected doctor checks to run concurrently, saw peak ${peak}`);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+export async function test_reused_service_auth_check_detects_revoked_session_live(): Promise<void> {
+  let revoked = false;
+  let projectHits = 0;
+  let roleHits = 0;
+  const http = new HttpClient({
+    baseUrl: "https://school.example.edu",
+    credentials: { username: "student", accessToken: "live-token" },
+    fetch: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === "/api/auth/method") return Response.json({ method: "saml" });
+      if (revoked) return Response.json({ error: "revoked" }, { status: 401 });
+      if (url.pathname === "/api/projects") {
+        projectHits += 1;
+        return Response.json([{ id: 5183, unit: { id: 15, code: "FIT1061", name: "AI", active: true } }]);
+      }
+      if (url.pathname === "/api/unit_roles") {
+        roleHits += 1;
+        return Response.json([]);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    },
+  });
+  const service = new OnTrackService(
+    { current: { baseUrl: "https://school.example.edu", username: "student" } },
+    new OnTrackClient(http),
+    createClock("2026-07-26T12:00:00Z"),
+  );
+
+  // First authCheck succeeds and settles memoized slots.
+  const first = await service.authCheck() as { projects: number };
+  assert.equal(first.projects, 1);
+  assert.equal(projectHits, 1);
+  assert.equal(roleHits, 1);
+
+  // Session is revoked upstream: a second authCheck on the SAME reused service MUST hit live and fail with auth error.
+  revoked = true;
+  await assert.rejects(
+    service.authCheck(),
+    (error) => error instanceof CliError && error.category === "auth",
+  );
 }

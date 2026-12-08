@@ -27,8 +27,29 @@ export function readGradeDefinitions(value: unknown): GradeDefinition[] {
   });
 }
 
+const fallbackLabels = new Map<number, string>(
+  [...fallback.entries()].map(([value, definition]) => [value, `${definition.abbreviation} (${definition.name})`]),
+);
+
+const labelIndexCache = new WeakMap<readonly GradeDefinition[], ReadonlyMap<number, string>>();
+
+export function gradeLabelMap(definitions: readonly GradeDefinition[]): ReadonlyMap<number, string> {
+  if (definitions.length === 0) return fallbackLabels;
+  let cached = labelIndexCache.get(definitions);
+  if (!cached) {
+    const index = new Map<number, string>();
+    for (const definition of definitions) {
+      if (!index.has(definition.value)) {
+        index.set(definition.value, `${definition.abbreviation} (${definition.name})`);
+      }
+    }
+    labelIndexCache.set(definitions, index);
+    cached = index;
+  }
+  return cached;
+}
+
 export function gradeLabel(value: number | null, definitions: readonly GradeDefinition[]): string {
   if (value === null) return "-";
-  const match = definitions.find((definition) => definition.value === value) ?? (definitions.length === 0 ? fallback.get(value) : undefined);
-  return match ? `${match.abbreviation} (${match.name})` : String(value);
+  return gradeLabelMap(definitions).get(value) ?? String(value);
 }

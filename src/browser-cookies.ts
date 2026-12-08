@@ -7,7 +7,7 @@ import {
   type GetCookiesResult,
   type ProfileType,
 } from "@steipete/sweet-cookie";
-import { existsSync } from "node:fs";
+import { access, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix } from "node:path";
 
@@ -39,6 +39,8 @@ export interface BrowserCookieOptions {
 }
 
 const COOKIE_NAMES = ["username", "refresh_token"] as const;
+const CHROMIUM_PROFILE_NAMES = ["Default", "Guest Profile", ...Array.from({ length: 50 }, (_, index) => `Profile ${index + 1}`)];
+const CHROMIUM_PROFILE_ORDER = new Map(CHROMIUM_PROFILE_NAMES.map((name, index) => [name, index]));
 
 export async function authenticationCookieCandidates(
   baseUrl: string,
@@ -47,43 +49,195 @@ export async function authenticationCookieCandidates(
   return browserCookieCandidates(baseUrl, options);
 }
 
+type ProbeOutcome =
+  | { readonly ok: true; readonly browser: BrowserName; readonly result: GetCookiesResult }
+  | { readonly ok: false; readonly browser: BrowserName; readonly error: unknown };
+
+// Process-wide FIFO queue for macOS Chromium-family cookie probes (Chrome/Edge) so concurrent
+// callers in the same process (e.g. `doctor --live --cookies` + renewal) never trigger
+// overlapping Safe Storage Keychain prompts. The slot stays held until the underlying extractor
+// settles even if the caller times out early.
+let macosChromiumQueue: Promise<void> | undefined;
+
+async function runBrowserProbe(
+  browser: BrowserName,
+  request: GetCookiesOptions,
+  deadline: number,
+  keychainPromptTimeoutMs: number | undefined,
+  getCookies: CookieExtractor,
+  signal: AbortSignal | undefined,
+  onProbeSettled?: () => void,
+): Promise<ProbeOutcome> {
+  if (signal?.aborted) {
+    onProbeSettled?.();
+    return { ok: false, browser, error: Object.assign(new Error("Browser cookie read cancelled"), { code: "ABORT" }) };
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    onProbeSettled?.();
+    return { ok: false, browser, error: Object.assign(new Error("Browser cookie read timed out"), { code: "TIMEOUT" }) };
+  }
+  const probeTimeoutMs = Math.min(keychainPromptTimeoutMs ?? 5_000, remaining);
+  request.timeoutMs = Math.min(request.timeoutMs ?? probeTimeoutMs, remaining);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  let probe: Promise<GetCookiesResult>;
+  try {
+    probe = Promise.resolve(getCookies(request));
+  } catch (error) {
+    probe = Promise.reject(error);
+  }
+  // Suppress late rejections if timeout or abort wins the race first, and hold any shared
+  // Chromium Keychain slot until the extractor itself settles.
+  probe.catch(() => {}).finally(() => { onProbeSettled?.(); });
+  try {
+    const result = await Promise.race([
+      probe,
+      new Promise<GetCookiesResult>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(new Error("Browser cookie read timed out"), { code: "TIMEOUT" }));
+        }, remaining);
+        onAbort = () => reject(Object.assign(new Error("Browser cookie read cancelled"), { code: "ABORT" }));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (signal?.aborted) onAbort();
+      }),
+    ]);
+    return { ok: true, browser, result };
+  } catch (error) {
+    return { ok: false, browser, error };
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function runSerializedMacosChromiumProbe(
+  browser: BrowserName,
+  request: GetCookiesOptions,
+  deadline: number,
+  keychainPromptTimeoutMs: number | undefined,
+  getCookies: CookieExtractor,
+  signal: AbortSignal | undefined,
+): Promise<ProbeOutcome> {
+  if (signal?.aborted) {
+    return { ok: false, browser, error: Object.assign(new Error("Browser cookie read cancelled"), { code: "ABORT" }) };
+  }
+  const previous = macosChromiumQueue;
+  let release!: () => void;
+  let released = false;
+  const releaseOnce = (): void => {
+    if (released) return;
+    released = true;
+    release();
+  };
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous ? previous.then(() => gate, () => gate) : gate;
+  macosChromiumQueue = tail;
+  tail.finally(() => {
+    if (macosChromiumQueue === tail) macosChromiumQueue = undefined;
+  });
+
+  if (previous) {
+    const waitBudget = deadline - Date.now();
+    if (waitBudget <= 0) {
+      releaseOnce();
+      return { ok: false, browser, error: Object.assign(new Error("Browser cookie read timed out"), { code: "TIMEOUT" }) };
+    }
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        previous,
+        new Promise<never>((_resolve, reject) => {
+          waitTimer = setTimeout(() => {
+            reject(Object.assign(new Error("Browser cookie read timed out"), { code: "TIMEOUT" }));
+          }, waitBudget);
+          onAbort = () => reject(Object.assign(new Error("Browser cookie read cancelled"), { code: "ABORT" }));
+          signal?.addEventListener("abort", onAbort, { once: true });
+          if (signal?.aborted) onAbort();
+        }),
+      ]);
+    } catch (error) {
+      releaseOnce();
+      return { ok: false, browser, error };
+    } finally {
+      clearTimeout(waitTimer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  return runBrowserProbe(browser, request, deadline, keychainPromptTimeoutMs, getCookies, signal, releaseOnce);
+}
+
 export async function browserCookieCandidates(
   baseUrl: string,
   options: BrowserCookieOptions = {},
 ): Promise<BrowserCookieCandidate[]> {
+  if (options.signal?.aborted) return [];
   const requestUrl = new URL("/api/auth/access-token", baseUrl).href;
   const platform = options.platform ?? process.platform;
   const browsers = platform === "darwin"
     ? ["chrome", "edge", "firefox", "safari"] as const
     : ["chrome", "edge", "firefox"] as const;
   const getCookies = options.getCookies ?? extractCookies;
+  const budgetMs = options.timeoutMs ?? options.keychainPromptTimeoutMs ?? 8_000;
+  const deadline = Date.now() + budgetMs;
+
+  const requests = await Promise.all(
+    browsers.map(async (browser) => ({
+      browser,
+      request: await cookieRequest(requestUrl, browser, platform, options),
+    })),
+  );
+  if (options.signal?.aborted) return [];
+
+  const outcomesByBrowser = new Map<BrowserName, ProbeOutcome>();
+  if (platform === "darwin") {
+    // On macOS, Chrome and Edge both request Safe Storage Keychain authorization; serialize
+    // Chromium-family probes through the process-wide queue so concurrent callers never overlap
+    // Keychain prompts, while probing Firefox and Safari concurrently.
+    const chromium = requests.filter(({ browser }) => browser === "chrome" || browser === "edge");
+    const other = requests.filter(({ browser }) => browser !== "chrome" && browser !== "edge");
+    await Promise.all([
+      (async () => {
+        for (const { browser, request } of chromium) {
+          outcomesByBrowser.set(
+            browser,
+            await runSerializedMacosChromiumProbe(browser, request, deadline, options.keychainPromptTimeoutMs, getCookies, options.signal),
+          );
+        }
+      })(),
+      ...other.map(async ({ browser, request }) => {
+        outcomesByBrowser.set(
+          browser,
+          await runBrowserProbe(browser, request, deadline, options.keychainPromptTimeoutMs, getCookies, options.signal),
+        );
+      }),
+    ]);
+  } else {
+    await Promise.all(requests.map(async ({ browser, request }) => {
+      outcomesByBrowser.set(
+        browser,
+        await runBrowserProbe(browser, request, deadline, options.keychainPromptTimeoutMs, getCookies, options.signal),
+      );
+    }));
+  }
+
   const results: GetCookiesResult[] = [];
   const warnings = new Set<string>();
-  const deadline = Date.now() + (options.timeoutMs ?? options.keychainPromptTimeoutMs ?? 8_000);
   for (const browser of browsers) {
-    const remaining = deadline - Date.now();
-    if (options.signal?.aborted || remaining <= 0) break;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    try {
-      const request = cookieRequest(requestUrl, browser, platform, options);
-      request.timeoutMs = Math.min(request.timeoutMs ?? 5_000, remaining);
-      const result = await Promise.race([
-        getCookies(request),
-        new Promise<GetCookiesResult>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            reject(Object.assign(new Error("Browser cookie read timed out"), { code: "TIMEOUT" }));
-          }, remaining);
-        }),
-      ]);
-      results.push(result);
-      for (const warning of result.warnings) warnings.add(normalizeWarning(browser, warning, platform));
-    } catch (error) {
-      warnings.add(extractorFailure(browser, error, platform));
-      if (timedOut) break;
-    } finally {
-      clearTimeout(timer);
+    const outcome = outcomesByBrowser.get(browser);
+    if (!outcome) continue;
+    if (outcome.ok) {
+      results.push(outcome.result);
+      for (const warning of outcome.result.warnings) {
+        warnings.add(normalizeWarning(outcome.browser, warning, platform));
+      }
+    } else {
+      const err = outcome.error;
+      const code = typeof err === "object" && err !== null && "code" in err ? (err as { code?: unknown }).code : undefined;
+      if (code === "ABORT") continue;
+      warnings.add(extractorFailure(outcome.browser, err, platform));
     }
   }
   for (const warning of warnings) options.onWarning?.(warning);
@@ -109,14 +263,14 @@ export async function browserCookieCandidates(
   });
 }
 
-function cookieRequest(
+async function cookieRequest(
   url: string,
   browser: BrowserName,
   platform: NodeJS.Platform,
   options: BrowserCookieOptions,
-): GetCookiesOptions {
+): Promise<GetCookiesOptions> {
   const profile = platform === "darwin" && (browser === "chrome" || browser === "edge")
-    ? macosChromiumProfiles(browser, options)
+    ? await macosChromiumProfiles(browser, options)
     : ALL_PROFILES;
   return {
     url,
@@ -130,12 +284,15 @@ function cookieRequest(
   };
 }
 
-function macosChromiumProfiles(
+async function pathReadable(path: string): Promise<boolean> {
+  return access(path).then(() => true, () => false);
+}
+
+async function macosChromiumProfiles(
   browser: "chrome" | "edge",
   options: BrowserCookieOptions,
-): ProfileType {
+): Promise<ProfileType> {
   const home = options.homeDir ?? homedir();
-  const fileExists = options.fileExists ?? existsSync;
   const macPath = posix.join;
   const roots = browser === "chrome"
     ? [
@@ -143,12 +300,30 @@ function macosChromiumProfiles(
       macPath(home, "Library/Application Support/BraveSoftware/Brave-Browser"),
     ]
     : [macPath(home, "Library/Application Support/Microsoft Edge")];
-  const names = ["Default", "Guest Profile", ...Array.from({ length: 50 }, (_, index) => `Profile ${index + 1}`)];
-  const found = names.filter((name) => roots.some((root) => [
-    macPath(root, name, "Cookies"),
-    macPath(root, name, "Network/Cookies"),
-  ].some(fileExists)));
-  return found.length ? found : ALL_PROFILES;
+  if (options.fileExists) {
+    const fileExists = options.fileExists;
+    const found = CHROMIUM_PROFILE_NAMES.filter((name) => roots.some((root) => [
+      macPath(root, name, "Cookies"),
+      macPath(root, name, "Network/Cookies"),
+    ].some(fileExists)));
+    return found.length ? found : ALL_PROFILES;
+  }
+  // 1-2 readdir calls instead of 312 synchronous existsSync calls across 52 guessed profiles.
+  const discovered = new Set<string>();
+  await Promise.all(roots.map(async (root) => {
+    const entries = await readdir(root, { withFileTypes: true }).catch(() => null);
+    if (!entries) return;
+    const candidates = entries
+      .filter((entry) => entry.isDirectory() && CHROMIUM_PROFILE_ORDER.has(entry.name))
+      .map((entry) => entry.name);
+    await Promise.all(candidates.map(async (name) => {
+      if (await pathReadable(macPath(root, name, "Cookies")) || await pathReadable(macPath(root, name, "Network/Cookies"))) {
+        discovered.add(name);
+      }
+    }));
+  }));
+  if (discovered.size === 0) return ALL_PROFILES;
+  return [...discovered].sort((left, right) => (CHROMIUM_PROFILE_ORDER.get(left) ?? 0) - (CHROMIUM_PROFILE_ORDER.get(right) ?? 0));
 }
 
 function extractorFailure(browser: BrowserName, error: unknown, platform: NodeJS.Platform): string {

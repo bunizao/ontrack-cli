@@ -44,7 +44,13 @@ export interface DownloadResponse {
   readonly bytes: Uint8Array;
   readonly contentType: string | null;
   readonly filename: string | null;
+  readonly etag?: string | null;
+  readonly lastModified?: string | null;
 }
+
+export type ConditionalDownloadResponse =
+  | ({ readonly notModified: false } & DownloadResponse)
+  | { readonly notModified: true; readonly etag?: string | null; readonly lastModified?: string | null };
 
 export interface JsonResponse {
   readonly status: number;
@@ -59,6 +65,9 @@ interface ByteRange {
 
 const maxDownloadBytes = 256 * 1024 * 1024;
 const maxErrorResponseBytes = 64 * 1024;
+const maxInitialBufferBytes = 16 * 1024 * 1024;
+const rangeConcurrency = 4;
+const utf8Decoder = new TextDecoder();
 
 function archiveTooLarge(): CliError {
   return new CliError("upstream_api", "OnTrack download exceeds the 256 MiB limit");
@@ -121,7 +130,10 @@ async function responseBytes(response: Response, limit?: number): Promise<Uint8A
   }
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
-  let bytes = new Uint8Array(Math.min(64 * 1024, limit));
+  const initialCapacity = contentLength !== undefined && contentLength > 0
+    ? Math.min(contentLength, limit, maxInitialBufferBytes)
+    : Math.min(64 * 1024, limit);
+  let bytes = new Uint8Array(initialCapacity);
   let total = 0;
   while (true) {
     const { done, value } = await reader.read();
@@ -140,7 +152,7 @@ async function responseBytes(response: Response, limit?: number): Promise<Uint8A
     bytes.set(value, total);
     total = nextTotal;
   }
-  return bytes.subarray(0, total);
+  return total === bytes.length ? bytes : bytes.subarray(0, total);
 }
 
 async function errorResponseBytes(response: Response): Promise<Uint8Array> {
@@ -163,7 +175,7 @@ async function errorResponseBytes(response: Response): Promise<Uint8Array> {
 function upstreamErrorDetail(bytes: Uint8Array): string | undefined {
   if (bytes.length === 0) return undefined;
   try {
-    const value = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const value = JSON.parse(utf8Decoder.decode(bytes)) as unknown;
     if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
     const error = Reflect.get(value, "error");
     if (typeof error !== "string") return undefined;
@@ -204,7 +216,7 @@ export class HttpClient {
   async requestWithStatus(path: string, options: HttpRequestOptions = {}): Promise<JsonResponse> {
     const response = await this.#response(path, options);
     try {
-      return { status: response.status, value: JSON.parse(new TextDecoder().decode(response.bytes)) as unknown };
+      return { status: response.status, value: JSON.parse(utf8Decoder.decode(response.bytes)) as unknown };
     } catch {
       throw new CliError("upstream_contract", "OnTrack returned invalid JSON");
     }
@@ -218,9 +230,47 @@ export class HttpClient {
     const headers = new Headers(options.headers);
     if (!headers.has("Accept")) headers.set("Accept", "application/octet-stream");
     const first = await this.#response(path, { ...options, headers }, maxDownloadBytes);
+    return this.#finishDownload(path, options, headers, first);
+  }
+
+  async downloadFileConditional(
+    path: string,
+    options: HttpRequestOptions & { readonly etag?: string | null; readonly lastModified?: string | null } = {},
+  ): Promise<ConditionalDownloadResponse> {
+    const headers = new Headers(options.headers);
+    if (!headers.has("Accept")) headers.set("Accept", "application/octet-stream");
+    if (options.etag) headers.set("If-None-Match", options.etag);
+    if (options.lastModified) headers.set("If-Modified-Since", options.lastModified);
+    const first = await this.#response(path, { ...options, headers }, maxDownloadBytes, true);
+    if (first.status === 304) {
+      const etag = first.headers.get("ETag") ?? options.etag ?? undefined;
+      const lastModified = first.headers.get("Last-Modified") ?? options.lastModified ?? undefined;
+      return {
+        notModified: true,
+        ...(etag ? { etag } : {}),
+        ...(lastModified ? { lastModified } : {}),
+      };
+    }
+    const cleanHeaders = new Headers(headers);
+    cleanHeaders.delete("If-None-Match");
+    cleanHeaders.delete("If-Modified-Since");
+    const downloaded = await this.#finishDownload(path, options, cleanHeaders, first);
+    return { notModified: false, ...downloaded };
+  }
+
+  async #finishDownload(
+    path: string,
+    options: HttpRequestOptions,
+    headers: Headers,
+    first: HttpResponse,
+  ): Promise<DownloadResponse> {
+    const etag = first.headers.get("ETag");
+    const lastModified = first.headers.get("Last-Modified");
     const metadata = {
       contentType: first.headers.get("Content-Type")?.split(";", 1)[0]?.trim() || null,
       filename: responseFilename(first.headers.get("Content-Disposition")),
+      ...(etag ? { etag } : {}),
+      ...(lastModified ? { lastModified } : {}),
     };
     if (first.status !== 206) return { bytes: first.bytes, ...metadata };
 
@@ -229,18 +279,53 @@ export class HttpClient {
     const bytes = new Uint8Array(initialRange.total);
     bytes.set(first.bytes, 0);
     let offset = initialRange.end + 1;
+    const chunkSize = initialRange.end - initialRange.start + 1;
+
     while (offset < initialRange.total) {
-      const rangeHeaders = new Headers(headers);
-      rangeHeaders.set("Range", `bytes=${offset}-`);
-      const response = await this.#response(path, { ...options, headers: rangeHeaders }, maxDownloadBytes);
-      const range = requireContentRange(response, offset, initialRange.total);
-      bytes.set(response.bytes, offset);
-      offset = range.end + 1;
+      const remaining = initialRange.total - offset;
+      // Single remaining chunk or tiny chunk: open-ended Range request (matches server/test contract).
+      if (remaining <= chunkSize || chunkSize <= 0) {
+        const rangeHeaders = new Headers(headers);
+        rangeHeaders.set("Range", `bytes=${offset}-`);
+        const response = await this.#response(path, { ...options, headers: rangeHeaders }, maxDownloadBytes);
+        const range = requireContentRange(response, offset, initialRange.total);
+        bytes.set(response.bytes, offset);
+        offset = range.end + 1;
+        continue;
+      }
+
+      // Pipeline up to rangeConcurrency chunks concurrently.
+      const batch: Array<{ readonly start: number; readonly end: number; readonly openEnded: boolean }> = [];
+      let cursor = offset;
+      while (batch.length < rangeConcurrency && cursor < initialRange.total) {
+        const end = Math.min(cursor + chunkSize - 1, initialRange.total - 1);
+        const openEnded = end === initialRange.total - 1;
+        batch.push({ start: cursor, end, openEnded });
+        cursor = end + 1;
+      }
+
+      const responses = await Promise.all(batch.map((chunk) => {
+        const rangeHeaders = new Headers(headers);
+        rangeHeaders.set("Range", chunk.openEnded ? `bytes=${chunk.start}-` : `bytes=${chunk.start}-${chunk.end}`);
+        return this.#response(path, { ...options, headers: rangeHeaders }, maxDownloadBytes);
+      }));
+
+      let contiguousEnd = offset - 1;
+      for (let index = 0; index < batch.length; index += 1) {
+        const chunk = batch[index]!;
+        const response = responses[index]!;
+        const range = requireContentRange(response, chunk.start, initialRange.total);
+        bytes.set(response.bytes, chunk.start);
+        if (chunk.start === contiguousEnd + 1) {
+          contiguousEnd = Math.max(contiguousEnd, range.end);
+        }
+      }
+      offset = contiguousEnd + 1;
     }
     return { bytes, ...metadata };
   }
 
-  async #response(path: string, options: HttpRequestOptions, responseLimit?: number): Promise<HttpResponse> {
+  async #response(path: string, options: HttpRequestOptions, responseLimit?: number, allowNotModified = false): Promise<HttpResponse> {
     const url = new URL(path.replace(/^\//, ""), this.#baseUrl);
     for (const [key, value] of Object.entries(options.query ?? {})) {
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
@@ -252,6 +337,7 @@ export class HttpClient {
       const startedAt = Date.now();
       const response = await this.#send(url, method, options, responseLimit);
       this.#trace?.({ method, url: url.toString(), status: response.status, ms: Date.now() - startedAt });
+      if (allowNotModified && response.status === 304) return response;
       if ((response.status === 401 || response.status === 419) && method === "GET" && attempt === 0 && this.#refresh) {
         if (sessionVersion === this.#sessionVersion) {
           await this.#refreshOnce(options.signal ?? this.#signal ?? new AbortController().signal, usedCredentials);

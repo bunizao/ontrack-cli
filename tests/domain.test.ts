@@ -11,6 +11,8 @@ export function test_civil_dates_compare_without_manufacturing_instants(): void 
   const later = CivilDate.parse("2026-07-02");
   assert.equal(earlier.compare(later), -1);
   assert.equal(later.compare(earlier), 1);
+  assert.equal(earlier.addDays(0), earlier);
+  assert.equal(earlier.addDays(1).toString(), "2026-07-02");
   assert.equal(CivilDate.parse("2026-07-01").toString(), "2026-07-01");
   assert.throws(() => CivilDate.parse("2026-7-1"), /civil date/i);
 }

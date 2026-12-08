@@ -72,10 +72,11 @@ export async function test_macos_chromium_profiles_are_probed_without_reading_th
     },
   });
 
-  assert.deepEqual(received[0]?.chromeProfile, ["Default", "Profile 3"]);
-  assert.equal(received[1]?.edgeProfile, ALL_PROFILES);
-  assert.equal(received[2]?.firefoxProfile, ALL_PROFILES);
-  assert.deepEqual(received[3]?.browsers, ["safari"]);
+  const byBrowser = new Map(received.map((options) => [options.browsers?.[0], options]));
+  assert.deepEqual(byBrowser.get("chrome")?.chromeProfile, ["Default", "Profile 3"]);
+  assert.equal(byBrowser.get("edge")?.edgeProfile, ALL_PROFILES);
+  assert.equal(byBrowser.get("firefox")?.firefoxProfile, ALL_PROFILES);
+  assert.deepEqual(byBrowser.get("safari")?.browsers, ["safari"]);
 }
 
 export async function test_browser_cookie_discovery_keeps_browser_profiles_separate(): Promise<void> {
@@ -283,16 +284,118 @@ export async function test_browser_cookie_discovery_maps_url_only_cookies_to_the
 export async function test_browser_cookie_discovery_bounds_the_whole_probe(): Promise<void> {
   let calls = 0;
   const warnings: string[] = [];
+  const startedAt = Date.now();
   const result = await browserCookieCandidates("https://ontrack.example.edu", {
-    timeoutMs: 5, platform: "linux",
+    timeoutMs: 10, platform: "linux",
     getCookies: async (options) => {
       calls += 1;
-      assert.ok((options.timeoutMs ?? 0) <= 5);
+      assert.ok((options.timeoutMs ?? 0) <= 10);
       return new Promise(() => {});
     },
     onWarning: (warning) => warnings.push(warning),
   });
+  const elapsedMs = Date.now() - startedAt;
   assert.equal(result.length, 0);
-  assert.equal(calls, 1);
+  assert.equal(calls, 3, "browsers are probed concurrently within one shared deadline");
+  assert.ok(elapsedMs < 200, `concurrent probe took too long: ${elapsedMs}ms`);
   assert.ok(warnings.some((warning) => warning.includes("TIMEOUT")));
+}
+
+export async function test_macos_serializes_chromium_probes_while_running_non_chromium_in_parallel(): Promise<void> {
+  const active = new Set<string>();
+  let chromiumOverlap = false;
+  let nonChromiumOverlappedChrome = false;
+  const order: string[] = [];
+  await browserCookieCandidates("https://ontrack.example.edu", {
+    platform: "darwin",
+    getCookies: async (options) => {
+      const browser = options.browsers?.[0] ?? "";
+      order.push(`start:${browser}`);
+      if ((browser === "chrome" || browser === "edge") && (active.has("chrome") || active.has("edge"))) {
+        chromiumOverlap = true;
+      }
+      if ((browser === "firefox" || browser === "safari") && active.has("chrome")) {
+        nonChromiumOverlappedChrome = true;
+      }
+      active.add(browser);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active.delete(browser);
+      order.push(`end:${browser}`);
+      return { cookies: [], warnings: [] };
+    },
+  });
+  assert.equal(chromiumOverlap, false, "Chrome and Edge must not overlap on macOS");
+  assert.equal(nonChromiumOverlappedChrome, true, "Firefox/Safari should run concurrently with Chrome on macOS");
+  assert.ok(order.indexOf("end:chrome") < order.indexOf("start:edge"), "Edge must start only after Chrome completes");
+}
+
+export async function test_losing_probe_rejection_after_timeout_does_not_emit_unhandled_rejection(): Promise<void> {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await browserCookieCandidates("https://ontrack.example.edu", {
+      platform: "linux",
+      timeoutMs: 10,
+      getCookies: () => new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error("late probe rejection")), 30);
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+}
+
+export async function test_macos_serializes_chromium_probes_across_concurrent_invocations(): Promise<void> {
+  let activeChromium = 0;
+  let peakChromium = 0;
+  let chromiumRuns = 0;
+  let slowFinish!: () => void;
+  const slowGate = new Promise<void>((resolve) => { slowFinish = resolve; });
+  let firstCallStarted = false;
+
+  const extractor: CookieExtractor = async (options) => {
+    const browser = options.browsers?.[0] ?? "";
+    if (browser === "chrome" || browser === "edge") {
+      activeChromium += 1;
+      chromiumRuns += 1;
+      peakChromium = Math.max(peakChromium, activeChromium);
+      if (!firstCallStarted && browser === "chrome") {
+        firstCallStarted = true;
+        // Hold Chrome probe open past caller 1's timeout to verify later callers wait until extractor settles.
+        await slowGate;
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      activeChromium -= 1;
+    }
+    return { cookies: [], warnings: [] };
+  };
+
+  const first = browserCookieCandidates("https://ontrack.example.edu", {
+    platform: "darwin",
+    timeoutMs: 25,
+    getCookies: extractor,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const timedOutWaiter = browserCookieCandidates("https://ontrack.example.edu", {
+    platform: "darwin",
+    timeoutMs: 10,
+    getCookies: extractor,
+  });
+  await Promise.all([first, timedOutWaiter]);
+  // Even after a queued waiter times out, a third caller arriving while first's extractor is still
+  // running must stay serialized behind the held slot.
+  const third = browserCookieCandidates("https://ontrack.example.edu", {
+    platform: "darwin",
+    timeoutMs: 500,
+    getCookies: extractor,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  slowFinish();
+  await third;
+  assert.equal(peakChromium, 1, "concurrent browserCookieCandidates calls must never overlap Chromium probes on macOS");
+  assert.ok(chromiumRuns >= 3, `expected later caller to run after slot released, got ${chromiumRuns} Chromium probes`);
 }

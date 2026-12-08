@@ -1,5 +1,5 @@
 import { CliError } from "./errors.js";
-import { HttpClient, type DownloadResponse } from "./http.js";
+import { HttpClient, type ConditionalDownloadResponse, type DownloadResponse } from "./http.js";
 import { readProject, readProjects, readRoles, readTaskComment, readTaskComments, readTaskUpdate, readUnit } from "./readers.js";
 import type { Project, ProjectSummary, TaskComment, TaskUpdate, Unit, UnitRole } from "./types.js";
 import type { PreparedUpload } from "./types.js";
@@ -47,39 +47,128 @@ export interface AuthMethod {
   readonly redirect_to?: string | null;
 }
 
+interface MemoSlot<T> {
+  readonly promise: Promise<T>;
+  settled: boolean;
+  seeded?: boolean;
+}
+
 export class OnTrackClient {
   constructor(private readonly http: HttpClient) {}
 
   // Resolving a unit reads the list, and so does the command that follows; one
   // process is short enough that reading it twice is only a wasted round trip.
-  private readonly projectsByScope = new Map<boolean, Promise<ProjectSummary[]>>();
+  private readonly projectsByScope = new Map<boolean, MemoSlot<ProjectSummary[]>>();
+  // In-flight deduplication only for mutable project/unit/role/auth endpoints so a reused
+  // client coalesces concurrent fetches without serving stale settled server state forever.
+  private readonly inflightProjects = new Map<number, Promise<Project>>();
+  private readonly inflightUnits = new Map<number, Promise<Unit>>();
+  private readonly inflightRoles = new Map<boolean, Promise<UnitRole[]>>();
+  private readonly unitIdByProject = new Map<number, number>();
+  private seededAuthMethod: Promise<AuthMethod> | undefined;
+  private inflightAuthMethod: Promise<AuthMethod> | undefined;
 
-  async getProjects(includeInactive = false): Promise<ProjectSummary[]> {
-    let pending = this.projectsByScope.get(includeInactive);
-    if (!pending) {
-      pending = this.http.request("api/projects", { query: { include_inactive: includeInactive } }).then(readProjects);
-      this.projectsByScope.set(includeInactive, pending);
+  knownUnitId(projectId: number): number | undefined {
+    return this.unitIdByProject.get(projectId);
+  }
+
+  rememberProjectUnit(projectId: number, unitId: number): void {
+    this.unitIdByProject.set(projectId, unitId);
+  }
+
+  seedProjects(includeInactive: boolean, projects: ProjectSummary[]): void {
+    for (const project of projects) this.unitIdByProject.set(project.id, project.unit.id);
+    if (!this.projectsByScope.has(includeInactive)) {
+      this.projectsByScope.set(includeInactive, { promise: Promise.resolve(projects), settled: true, seeded: true });
     }
+  }
+
+  seedProject(project: Project): void {
+    this.unitIdByProject.set(project.id, project.unit.id);
+  }
+
+  seedUnit(_unit: Unit): void {}
+
+  seedAuthMethod(method: AuthMethod | Promise<AuthMethod | undefined>): void {
+    if (this.seededAuthMethod || this.inflightAuthMethod) return;
+    if (method instanceof Promise) {
+      this.seededAuthMethod = method.then((resolved) => resolved ?? this.fetchAuthMethod());
+    } else {
+      this.seededAuthMethod = Promise.resolve(method);
+    }
+  }
+
+  invalidateProjects(): void {
+    this.projectsByScope.clear();
+  }
+
+  invalidateProject(projectId: number): void {
+    this.inflightProjects.delete(projectId);
+  }
+
+  async getProjects(includeInactive = false, options?: { readonly live?: boolean }): Promise<ProjectSummary[]> {
+    const existing = this.projectsByScope.get(includeInactive);
+    if (existing && (!options?.live || !existing.settled)) {
+      return existing.promise;
+    }
+    const slot: MemoSlot<ProjectSummary[]> = {
+      promise: this.http.request("api/projects", { query: { include_inactive: includeInactive } })
+        .then((raw) => {
+          const projects = readProjects(raw);
+          for (const project of projects) this.unitIdByProject.set(project.id, project.unit.id);
+          slot.settled = true;
+          return projects;
+        })
+        .catch((error: unknown) => {
+          if (this.projectsByScope.get(includeInactive) === slot) this.projectsByScope.delete(includeInactive);
+          throw error;
+        }),
+      settled: false,
+    };
+    this.projectsByScope.set(includeInactive, slot);
+    return slot.promise;
+  }
+
+  async getProject(id: number, options?: { readonly live?: boolean }): Promise<Project> {
+    if (!options?.live) {
+      const existing = this.inflightProjects.get(id);
+      if (existing) return existing;
+    }
+    const pending = this.http.request(`api/projects/${id}`)
+      .then((raw) => {
+        const project = readProject(raw);
+        this.unitIdByProject.set(project.id, project.unit.id);
+        return project;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof CliError && error.statusCode === 403) {
+          throw new CliError(
+            "upstream_api",
+            `Project ${id} is not accessible. Project arguments use the id from \`ontrack projects --include-inactive\`, not list positions.`,
+            403,
+          );
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.inflightProjects.get(id) === pending) this.inflightProjects.delete(id);
+      });
+    this.inflightProjects.set(id, pending);
     return pending;
   }
 
-  async getProject(id: number): Promise<Project> {
-    try {
-      return readProject(await this.http.request(`api/projects/${id}`));
-    } catch (error) {
-      if (error instanceof CliError && error.statusCode === 403) {
-        throw new CliError(
-          "upstream_api",
-          `Project ${id} is not accessible. Project arguments use the id from \`ontrack projects --include-inactive\`, not list positions.`,
-          403,
-        );
-      }
-      throw error;
+  async getUnit(id: number, options?: { readonly live?: boolean }): Promise<Unit> {
+    if (!options?.live) {
+      const existing = this.inflightUnits.get(id);
+      if (existing) return existing;
     }
-  }
-
-  async getUnit(id: number): Promise<Unit> {
-    return readUnit(await this.http.request(`api/units/${id}`));
+    const pending = this.http.request(`api/units/${id}`)
+      .then(readUnit)
+      .finally(() => {
+        if (this.inflightUnits.get(id) === pending) this.inflightUnits.delete(id);
+      });
+    this.inflightUnits.set(id, pending);
+    return pending;
   }
 
   async downloadProjectResources(projectId: number): Promise<ProjectResourcesArchive> {
@@ -105,18 +194,31 @@ export class OnTrackClient {
     });
   }
 
+  async downloadTaskSheetConditional(
+    unitId: number,
+    taskDefinitionId: number,
+    validators: { readonly etag?: string | null; readonly lastModified?: string | null },
+  ): Promise<ConditionalDownloadResponse> {
+    return this.http.downloadFileConditional(`api/units/${unitId}/task_definitions/${taskDefinitionId}/task_pdf`, {
+      query: { as_attachment: true },
+      ...validators,
+    });
+  }
+
   async downloadTaskResources(unitId: number, taskDefinitionId: number): Promise<DownloadResponse> {
     return this.http.downloadFile(`api/units/${unitId}/task_definitions/${taskDefinitionId}/task_resources`);
   }
 
   async getTaskComments(projectId: number, taskDefinitionId: number): Promise<TaskComment[]> {
-    return readTaskComments(await this.http.request(
+    const comments = readTaskComments(await this.http.request(
       `api/projects/${projectId}/task_def_id/${taskDefinitionId}/comments`,
     ));
+    this.inflightProjects.delete(projectId);
+    return comments;
   }
 
   async updateTaskState(projectId: number, taskDefinitionId: number, state: WritableTaskState): Promise<TaskUpdate> {
-    return readTaskUpdate(await this.http.request(
+    const updated = readTaskUpdate(await this.http.request(
       `api/projects/${projectId}/task_def_id/${taskDefinitionId}`,
       {
         method: "PUT",
@@ -124,11 +226,13 @@ export class OnTrackClient {
         body: JSON.stringify({ trigger: state }),
       },
     ));
+    this.inflightProjects.delete(projectId);
+    return updated;
   }
 
   async addTaskComment(projectId: number, taskDefinitionId: number, message: string): Promise<TaskComment> {
     try {
-      return readTaskComment(await this.http.request(
+      const comment = readTaskComment(await this.http.request(
         `api/projects/${projectId}/task_def_id/${taskDefinitionId}/comments`,
         {
           method: "POST",
@@ -136,6 +240,8 @@ export class OnTrackClient {
           body: new URLSearchParams({ comment: message }),
         },
       ));
+      this.inflightProjects.delete(projectId);
+      return comment;
     } catch (error) {
       if (error instanceof CliError && error.category === "upstream_api") {
         throw new CliError(
@@ -168,25 +274,58 @@ export class OnTrackClient {
     if (response.status !== 201) {
       throw new CliError("upstream_contract", `OnTrack submission returned HTTP ${response.status}; expected HTTP 201`);
     }
+    this.inflightProjects.delete(projectId);
     return readTaskUpdate(response.value);
   }
 
-  async getRoles(activeOnly = true): Promise<UnitRole[]> {
-    return readRoles(await this.http.request("api/unit_roles", {
+  async getRoles(activeOnly = true, options?: { readonly live?: boolean }): Promise<UnitRole[]> {
+    if (!options?.live) {
+      const existing = this.inflightRoles.get(activeOnly);
+      if (existing) return existing;
+    }
+    const pending = this.http.request("api/unit_roles", {
       query: { active_only: activeOnly },
-    }));
+    })
+      .then(readRoles)
+      .finally(() => {
+        if (this.inflightRoles.get(activeOnly) === pending) this.inflightRoles.delete(activeOnly);
+      });
+    this.inflightRoles.set(activeOnly, pending);
+    return pending;
   }
 
-  async getAuthMethod(): Promise<AuthMethod> {
-    const value = await this.http.request("api/auth/method");
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      throw new CliError("upstream_contract", "auth method must be an object");
+  private fetchAuthMethod(): Promise<AuthMethod> {
+    return this.http.request("api/auth/method").then((value): AuthMethod => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new CliError("upstream_contract", "auth method must be an object");
+      }
+      const method = Reflect.get(value, "method");
+      const redirectTo = Reflect.get(value, "redirect_to");
+      if (typeof method !== "string" || (redirectTo !== undefined && redirectTo !== null && typeof redirectTo !== "string")) {
+        throw new CliError("upstream_contract", "auth method response is invalid");
+      }
+      return redirectTo === undefined ? { method } : { method, redirect_to: redirectTo };
+    });
+  }
+
+  async getAuthMethod(options?: { readonly live?: boolean }): Promise<AuthMethod> {
+    if (this.seededAuthMethod) {
+      // Consume one-shot seeded discovery promise (e.g. from `doctor --live`) on first use.
+      const seeded = this.seededAuthMethod;
+      this.seededAuthMethod = undefined;
+      const pending = seeded.finally(() => {
+        if (this.inflightAuthMethod === pending) this.inflightAuthMethod = undefined;
+      });
+      this.inflightAuthMethod = pending;
+      return pending;
     }
-    const method = Reflect.get(value, "method");
-    const redirectTo = Reflect.get(value, "redirect_to");
-    if (typeof method !== "string" || (redirectTo !== undefined && redirectTo !== null && typeof redirectTo !== "string")) {
-      throw new CliError("upstream_contract", "auth method response is invalid");
+    if (!options?.live && this.inflightAuthMethod) {
+      return this.inflightAuthMethod;
     }
-    return redirectTo === undefined ? { method } : { method, redirect_to: redirectTo };
+    const pending = this.fetchAuthMethod().finally(() => {
+      if (this.inflightAuthMethod === pending) this.inflightAuthMethod = undefined;
+    });
+    this.inflightAuthMethod = pending;
+    return pending;
   }
 }

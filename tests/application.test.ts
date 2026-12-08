@@ -638,3 +638,61 @@ export async function test_the_project_list_is_read_once_per_process(): Promise<
   await app.projects({ includeInactive: false });
   assert.deepEqual(reads, ["true", "false"], "each scope is fetched at most once");
 }
+
+export async function test_reused_client_coalesces_inflight_reads_without_serving_stale_project_or_unit_forever(): Promise<void> {
+  let unread = 0;
+  let taskName = "Initial Search";
+  let projectRequests = 0;
+  let unitRequests = 0;
+  const http = {
+    request: async (path: string): Promise<unknown> => {
+      if (path === "api/projects/5183") {
+        projectRequests += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {
+          id: 5183,
+          unit: { id: 15, code: "FIT1061", name: "AI" },
+          tasks: [{ id: 21, task_definition_id: 27, status: "working_on_it", num_new_comments: unread }],
+        };
+      }
+      if (path === "api/units/15") {
+        unitRequests += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {
+          id: 15,
+          code: "FIT1061",
+          name: "AI",
+          task_definitions: [{ id: 27, abbreviation: "1.1P", name: taskName, has_task_sheet: true }],
+        };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+  } as HttpClient;
+  const client = new OnTrackClient(http);
+  const app = new OnTrackApplication({ current: session("alice") }, client, createClock("2026-07-26T12:00:00Z"));
+
+  // Concurrent reads coalesce into one request each.
+  const [p1, p2, u1, u2] = await Promise.all([
+    client.getProject(5183),
+    client.getProject(5183),
+    client.getUnit(15),
+    client.getUnit(15),
+  ]);
+  assert.equal(p1.id, 5183);
+  assert.equal(p2.id, 5183);
+  assert.equal(u1.id, 15);
+  assert.equal(u2.id, 15);
+  assert.equal(projectRequests, 1, "concurrent getProject calls must coalesce");
+  assert.equal(unitRequests, 1, "concurrent getUnit calls must coalesce");
+
+  // Subsequent top-level operations on the reused service see fresh upstream changes immediately.
+  const firstChats = await app.chats(5183, {}) as Array<{ unread_comments: number; name: string }>;
+  assert.equal(firstChats[0]?.unread_comments, 0);
+  assert.equal(firstChats[0]?.name, "Initial Search");
+
+  unread = 4;
+  taskName = "Updated Search";
+  const secondChats = await app.chats(5183, {}) as Array<{ unread_comments: number; name: string }>;
+  assert.equal(secondChats[0]?.unread_comments, 4, "reused service must observe new tutor comments on next chats call");
+  assert.equal(secondChats[0]?.name, "Updated Search", "reused service must observe updated unit definitions on next call");
+}
