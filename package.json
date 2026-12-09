@@ -1,6 +1,6 @@
 {
   "name": "ontrack",
-  "version": "0.6.0-beta.2",
+  "version": "0.6.0",
   "description": "Terminal-first CLI for OnTrack and Doubtfire",
   "type": "module",
   "bin": {
@@ -58,10 +58,10 @@
     "url": "git+https://github.com/bunizao/ontrack-cli.git"
   },
   "dependencies": {
-    "@bunizao/cli-kit": "^0.11.0",
+    "@bunizao/cli-kit": "^0.12.0",
     "@opendocsg/pdf2md": "0.2.7",
     "@steipete/sweet-cookie": "0.4.0",
-    "okta-auth-cli": "0.3.0",
+    "okta-auth-cli": "0.4.0",
     "zod": "4.6.7"
   }
 }

@@ -29,7 +29,27 @@ jobs:
       - name: Verify release tag
         run: node scripts/verify-release-tag.mjs
       - run: npm pack
-      - uses: softprops/action-gh-release@v2
+      - name: Resolve release notes file
+        id: notes
+        run: |
+          version_tag="${GITHUB_REF_NAME#v}"
+          notes_file=".github/release-notes/${version_tag}.md"
+          if [ -f "${notes_file}" ]; then
+            echo "has_manual_notes=true" >> "$GITHUB_OUTPUT"
+            echo "notes_file=${notes_file}" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_manual_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish GitHub Release with manual notes
+        if: steps.notes.outputs.has_manual_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ steps.notes.outputs.notes_file }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: ontrack-*.tgz
+      - name: Publish GitHub Release with generated notes
+        if: steps.notes.outputs.has_manual_notes != 'true'
+        uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

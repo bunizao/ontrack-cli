@@ -1,8 +1,1 @@
-{
-  "ok": false,
-  "error": {
-    "code": "not_found",
-    "message": "No unit matches not-an-id. Your units: none. Use `ontrack units list --include-inactive` for project IDs."
-  },
-  "exit_code": 4
-}
+{"ok":false,"error":{"code":"not_found","message":"No unit matches not-an-id. Your units: none. Use `ontrack units list --include-inactive` for project IDs."},"exit_code":4}
