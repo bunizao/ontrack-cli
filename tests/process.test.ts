@@ -121,3 +121,23 @@ export async function test_distribution_cli_is_directly_executable(): Promise<vo
   const metadata = await stat("dist/cli.js");
   assert.notEqual(metadata.mode & 0o111, 0);
 }
+
+export async function test_process_clicolor_force_falls_through_to_colored_root_help(): Promise<void> {
+  const entrypoint = resolve("dist/cli.js");
+  const baseEnv = { ...process.env };
+  delete baseEnv.NO_COLOR;
+  delete baseEnv.FORCE_COLOR;
+  delete baseEnv.CLICOLOR_FORCE;
+
+  const colored = await run(process.execPath, [entrypoint, "--help"], {
+    env: { ...baseEnv, CLICOLOR_FORCE: "1" },
+  });
+  assert.equal(colored.code, 0, colored.stderr);
+  assert.match(colored.stdout, /\u001b\[/u, "CLICOLOR_FORCE must bypass plain root help fast path");
+
+  const suppressed = await run(process.execPath, [entrypoint, "--help"], {
+    env: { ...baseEnv, CLICOLOR_FORCE: "1", NO_COLOR: "1" },
+  });
+  assert.equal(suppressed.code, 0, suppressed.stderr);
+  assert.doesNotMatch(suppressed.stdout, /\u001b\[/u, "NO_COLOR must override CLICOLOR_FORCE");
+}

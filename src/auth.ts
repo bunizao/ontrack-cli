@@ -9,13 +9,12 @@ import { resolveCredentialSource } from "./config.js";
 import { CliError } from "./errors.js";
 import type { UserView } from "./types.js";
 import { safeUserView } from "./user.js";
-import { CdpError, loginWithCdp, type CdpLoginOptions, type CdpLoginResult } from "./cdp-login.js";
-import { attemptOktaSignIn, oktaRenewalDue, readOktaState, type OktaAttempt, type OktaState } from "./okta-renewal.js";
+import type { CdpLoginOptions, CdpLoginResult } from "./cdp-login.js";
+import type { OktaAttempt } from "./okta-renewal.js";
 import type { OktaCredentials, OnTrackOktaSession } from "./okta-sign-in.js";
-import { OKTA_SETUP } from "./okta-export.js";
-import { OktaSignInError } from "okta-auth-cli";
+import { OKTA_SETUP, oktaRenewalDue, readOktaState, type OktaState } from "./okta-state.js";
 
-import { readSessionCache, withFileLock, writeSessionCache, type SessionCacheOptions } from "./session-cache.js";
+import { readSessionCache, RENEW_LOCK_OPTIONS, withFileLock, writeSessionCache, type SessionCacheOptions } from "./session-cache.js";
 import { HttpClient } from "./http.js";
 import { cookieHeader, exchangeRefreshCookies, isFuture } from "./token-exchange.js";
 
@@ -414,7 +413,7 @@ async function readBrowserCookies(options: BrowserSessionOptions): Promise<reado
 }
 
 async function browserSession(options: LoginAuthenticatedSessionOptions, headless: boolean): Promise<AuthenticatedSession> {
-  const runCdp = options.cdpLogin ?? loginWithCdp;
+  const runCdp = options.cdpLogin ?? (await import("./cdp-login.js")).loginWithCdp;
   const loginUrl = await discoverLoginUrl(
     options.baseUrl, options.fetch ?? fetch, options.exchangeTimeoutMs ?? 30_000, options.signal,
   );
@@ -455,11 +454,12 @@ async function browserSession(options: LoginAuthenticatedSessionOptions, headles
     });
   } catch (error) {
     if (options.signal?.aborted) throw new CliError("cancellation", "Authentication cancelled.");
-    if (error instanceof CdpError) {
+    if (error instanceof Error && error.name === "CdpError") {
+      const cdpError = error as Error & { readonly hint?: string; readonly timedOut?: boolean };
       // OnTrack only issues the refresh cookie for remembered sign-ins; an interactive timeout without one usually means it was unticked.
-      const remember = error.timedOut && !headless && !sawRefreshCookie
+      const remember = cdpError.timedOut && !headless && !sawRefreshCookie
         ? ` OnTrack only issues the renewal cookie when "Remember me" is ticked on its sign-in page; tick it and sign in again.` : "";
-      throw new CliError("auth", error.message, undefined, error.hint ? `${error.hint}${remember}` : error.hint);
+      throw new CliError("auth", cdpError.message, undefined, cdpError.hint ? `${cdpError.hint}${remember}` : cdpError.hint);
     }
     throw error;
   }
@@ -615,7 +615,7 @@ async function resolveSession(options: ResolveAuthenticatedSessionOptions): Prom
       if (latest && latest.access_token !== seen?.access_token && !latest.access_token_invalidated
         && isFresh(latest.auth_token_expiry, currentTime(options)) && (!seen || latest.username === seen.username)) return cachedAuth(latest);
       return renewSession(options, latest);
-    }, { waitMs: 60_000, staleMs: 120_000 });
+    }, RENEW_LOCK_OPTIONS);
   } catch (error) {
     // Renewal inside the margin is opportunistic: a token that still has time left keeps working.
     if (!options.skipCache && cached && !cached.access_token_invalidated && isFuture(cached.auth_token_expiry, currentTime(options))
@@ -755,6 +755,7 @@ async function renewThroughOkta(options: BrowserSessionOptions, cached: StoredSe
     return error instanceof CliError ? { failure: error, stored: cached } : undefined;
   }
   options.onRenewing?.("Okta");
+  const { attemptOktaSignIn } = await import("./okta-renewal.js");
   const attempt = await cancellable(options.signal, () => attemptOktaSignIn({
     baseUrl: options.baseUrl, credentials, state, expectedUsername: cached.username, revokeRenewalCookies: revoke,
     ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -774,6 +775,7 @@ async function oktaLogin(options: LoginAuthenticatedSessionOptions): Promise<Aut
   try { previous = readStoredSession((await readSessionCache(options.sessionFile, options))?.value, options.baseUrl); }
   catch (error) { if (error instanceof CliError && error.category === "cancellation") throw error; }
   const credentials = await options.oktaCredentials();
+  const { attemptOktaSignIn } = await import("./okta-renewal.js");
   // A person asked: this lifts a block and the backoff, and keeps Okta's device token.
   const attempt = await cancellable(options.signal, () => attemptOktaSignIn({
     baseUrl: options.baseUrl, credentials, state: previous?.okta, explicit: true, revokeRenewalCookies: previous?.refresh_cookies,
@@ -815,7 +817,9 @@ function oktaAttemptError(attempt: Exclude<OktaAttempt, { outcome: "signed_in" }
   if (attempt.outcome === "waiting") return oktaBlockError(attempt.state, now);
   const error = attempt.error;
   if (attempt.state.blocked) return oktaBlockError(attempt.state, now);
-  if (error instanceof OktaSignInError && error.code === "network") return new CliError("network", `Okta sign-in failed: ${error.message}.`);
+  if (error instanceof Error && error.name === "OktaSignInError" && (error as { readonly code?: unknown }).code === "network") {
+    return new CliError("network", `Okta sign-in failed: ${error.message}.`);
+  }
   // okta-auth's messages name hosts, paths and steps only.
   const detail = error instanceof Error ? error.message : String(error);
   return new CliError("auth", `Okta sign-in failed: ${detail}.`, undefined, "Run `ontrack auth login --okta` to try again.");
@@ -1020,9 +1024,11 @@ export async function revokeStoredSession(options: ResolveAuthenticatedSessionOp
 
 export async function localAuthStatus(options: ResolveAuthenticatedSessionOptions): Promise<Record<string, unknown>> {
   const explicit = resolveCredentialSource(options.env, options.config ?? {});
-  const record = await readSessionCache(options.sessionFile, options);
+  const [record, profile] = await Promise.all([
+    readSessionCache(options.sessionFile, options),
+    options.browserProfileDir ? access(options.browserProfileDir).then(() => true, () => false) : Promise.resolve(false),
+  ]);
   const cached = readStoredSession(record?.value, options.baseUrl);
-  const profile = Boolean(options.browserProfileDir && await access(options.browserProfileDir).then(() => true, () => false));
   const now = currentTime(options);
   const cookies = cached?.refresh_cookies ? applicableCookies(cached.refresh_cookies, options.baseUrl, now) : [];
   const renewalExpiry = renewalCookieExpiry(cached);

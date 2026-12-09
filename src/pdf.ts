@@ -1,9 +1,8 @@
-import pdf2mdModule from "@opendocsg/pdf2md";
-
 import { CliError } from "./errors.js";
 
 const MAX_PAGES = 200;
 const MAX_MARKDOWN_BYTES = 4 * 1_024 * 1_024;
+const utf8Encoder = new TextEncoder();
 
 interface ParsedPdfDocument {
   readonly numPages: number;
@@ -16,7 +15,15 @@ type Pdf2Md = (
   callbacks: { readonly documentParsed: (document: ParsedPdfDocument) => void },
 ) => Promise<string>;
 
-const convertPdf = pdf2mdModule as unknown as Pdf2Md;
+let cachedConverter: Pdf2Md | undefined;
+
+async function defaultConverter(): Promise<Pdf2Md> {
+  if (!cachedConverter) {
+    const mod = await import("@opendocsg/pdf2md");
+    cachedConverter = (mod.default ?? mod) as unknown as Pdf2Md;
+  }
+  return cachedConverter;
+}
 
 export interface PdfMarkdown {
   readonly pages: number;
@@ -44,12 +51,13 @@ async function releasePdf(document: ParsedPdfDocument): Promise<void> {
   } catch {}
 }
 
-export async function pdfToMarkdown(bytes: Uint8Array, title: string, converter: Pdf2Md = convertPdf): Promise<PdfMarkdown> {
+export async function pdfToMarkdown(bytes: Uint8Array, title: string, converter?: Pdf2Md): Promise<PdfMarkdown> {
+  const convert = converter ?? await defaultConverter();
   let pages = 0;
   let body: string;
   let parsedDocument: ParsedPdfDocument | undefined;
   try {
-    body = await converter(bytes, {
+    body = await convert(bytes, {
       documentParsed: (document) => {
         parsedDocument = document;
         pages = document.numPages;
@@ -66,7 +74,7 @@ export async function pdfToMarkdown(bytes: Uint8Array, title: string, converter:
   if (!cleanBody) throw new CliError("upstream_contract", "Task sheet contains no extractable text");
   const heading = cleanText(title).replace(/\s+/gu, " ");
   const markdown = `# ${heading}\n\n${cleanBody}\n`;
-  if (new TextEncoder().encode(markdown).length > MAX_MARKDOWN_BYTES) {
+  if (utf8Encoder.encode(markdown).length > MAX_MARKDOWN_BYTES) {
     throw new CliError("upstream_contract", "Task sheet Markdown exceeds the 4 MiB output limit");
   }
   return { pages, markdown };
