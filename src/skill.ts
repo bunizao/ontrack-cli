@@ -24,7 +24,7 @@ export const INTENTS: readonly Intent[] = [
     when: "what does task X say / the task sheet",
     what: "The task sheet as Markdown.",
     command: "ontrack tasks read UNIT TASK",
-    then: "`tasks show` for status only",
+    then: "`--outline`, `--section`, or `--pages` for large sheets; `tasks show` for status only",
   },
   {
     when: "download the task sheet / task resources",
@@ -74,7 +74,7 @@ export const INTENTS: readonly Intent[] = [
     when: "use OnTrack from Claude on the web, ChatGPT or a phone",
     what: "Deploys a private remote MCP server and prints its URL and a pairing code.",
     command: "ontrack mcp deploy",
-    then: "follow \"Set up remote MCP\" below",
+    then: "follow [references/setup.md](references/setup.md)",
   },
   {
     when: "connect another AI app / the pairing code expired",
@@ -88,16 +88,44 @@ export const INTENTS: readonly Intent[] = [
   },
 ];
 
-// The person does three steps in a browser; the agent runs the rest and waits at each.
-const REMOTE_MCP_STEPS = [
-  "`ontrack auth status` works, so the site is configured",
-  "`okta-auth --help` runs; otherwise `npm install -g okta-auth-cli`",
-  "Run `okta-auth setup`. PERSON: saves their Okta username, password and authenticator secret on the page it opens",
-  "Run `npx wrangler whoami`; if signed out, run `npx wrangler login`. PERSON: approves Cloudflare in the browser",
-  "Run `ontrack mcp deploy` and give the person the `url` and `pairing_code` it prints",
-  "PERSON: adds the URL as a custom connector in their AI app and types the code on the approval page",
-  "Run `ontrack mcp status` and confirm `session.username` is theirs",
-];
+// One-time install, auth modes, renewal details, and remote MCP deployment live in references/setup.md
+// so SKILL.md stays concise on every normal turn.
+const SETUP_REFERENCE = [
+  "# OnTrack CLI Setup & Remote MCP",
+  "",
+  "## Install and Sign In",
+  "",
+  "```bash",
+  "npm install -g ontrack",
+  'export ONTRACK_BASE_URL="https://ontrack.example.edu"  # your institution\'s OnTrack site',
+  "ontrack auth login",
+  "```",
+  "",
+  "## Authentication & Session Renewal",
+  "",
+  "- Sign in with `ontrack auth login`: `--browser` opens a private CLI browser, `--reuse-browser` reuses the everyday browser's cookies, `--paste` reads credentials from stdin.",
+  "- `auth status --local` reads the cache without a network call, `auth renew` renews once, and `auth logout` ends the session and clears the session and read caches.",
+  "- Credentials set in the environment or config override the cache.",
+  "- `auth status --local` and `doctor` report `renewal_expires_at`. Under 24 hours left, ask the user to sign in on the OnTrack website or run `auth login`, because renewal stops working once it lapses. `doctor` exits 3 when a check fails.",
+  "",
+  "## Set Up Remote MCP",
+  "",
+  "Copy this checklist into your reply and tick each step as it is done. The person does three steps in a browser; the agent runs the rest and waits at each.",
+  "",
+  "```text",
+  "- [ ] `ontrack auth status` works, so the site is configured",
+  "- [ ] `okta-auth --help` runs; otherwise `npm install -g okta-auth-cli`",
+  "- [ ] Run `okta-auth setup`. PERSON: saves their Okta username, password and authenticator secret on the page it opens",
+  "- [ ] Run `npx wrangler whoami`; if signed out, run `npx wrangler login`. PERSON: approves Cloudflare in the browser",
+  "- [ ] Run `ontrack mcp deploy` and give the person the `url` and `pairing_code` it prints",
+  "- [ ] PERSON: adds the URL as a custom connector in their AI app and types the code on the approval page",
+  "- [ ] Run `ontrack mcp status` and confirm `session.username` is theirs",
+  "```",
+  "",
+  "- Remote MCP security: never ask for the Okta password or authenticator secret in chat, and never run `okta-auth export`.",
+  "- A pairing code lasts ten minutes and approves one client. Running `mcp deploy` again updates the server in place.",
+  "",
+].join("\n");
 
 const DESCRIPTION =
   "Reads OnTrack and Doubtfire units, tasks, task sheets and tutor chats from the terminal; sets task status, submits files and messages tutors when asked";
@@ -116,25 +144,18 @@ export function skillFiles(program: ProgramDescription, version: string): Record
       title: "OnTrack CLI",
       intro: [
         "Use `ontrack` to inspect and update OnTrack from a terminal. Start from what the user said, not from ids.",
-        "`UNIT` is a project ID, or the unit's code or name exactly as OnTrack shows it; `ontrack courses` is the vocabulary for this site. `TASK` is the task abbreviation shown by `ontrack tasks UNIT`, or a task definition ID. Never assume what a code or abbreviation looks like; if a reference matches several units the CLI lists their project IDs, so pick one rather than guess.",
+        "`UNIT` is a project ID, unit code, or name shown by `ontrack courses`; `TASK` is the abbreviation shown by `ontrack tasks UNIT` or a task definition ID. Never guess ambiguous references — pick a project ID from the list the CLI prints.",
       ].join("\n\n"),
       intents: INTENTS,
-      workflows: [{ title: "Set up remote MCP", steps: REMOTE_MCP_STEPS }],
       rules: [
-        "`courses`, `units` and `projects` are interchangeable.",
+        "`courses`, `units` and `projects` are interchangeable; pass `--compact` for compact JSON without null/false defaults.",
         "`chats read` is the exception to the `read` rule: it marks the comments read upstream, so `ontrack chats` stops flagging them; it needs `--yes`.",
-        "Sign in with `ontrack auth login`: `--browser` opens a private CLI browser, `--reuse-browser` reuses the everyday browser's cookies, `--paste` reads credentials from stdin. `auth status --local` reads the cache without a network call, `auth renew` renews once, and `auth logout` ends the session and deletes the cache. Credentials set in the environment or config override the cache.",
-        "Remote MCP: never ask for the Okta password or authenticator secret in chat, and never run `okta-auth export`. A pairing code lasts ten minutes and approves one client. Running `mcp deploy` again updates the server in place.",
-        "`auth status --local` and `doctor` report `renewal_expires_at`. Under 24 hours left, ask the user to sign in on the OnTrack website or run `auth login`, because renewal stops working once it lapses. `doctor` exits 3 when a check fails.",
+        "First-time setup, auth login modes, session renewal (`renewal_expires_at`), and remote MCP deployment live in [references/setup.md](references/setup.md).",
       ],
-      setup: [
-        "```bash",
-        "npm install -g ontrack",
-        "export ONTRACK_BASE_URL=\"https://ontrack.example.edu\"  # your institution's OnTrack site",
-        "ontrack auth login",
-        "```",
-      ].join("\n"),
       program,
+    },
+    references: {
+      "setup.md": SETUP_REFERENCE,
     },
     version,
     repository: "https://github.com/bunizao/ontrack-cli",

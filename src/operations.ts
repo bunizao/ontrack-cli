@@ -9,8 +9,8 @@ import { writableTaskStates } from "./status.js";
 // Workers. Downloads and submissions write or read local files, so they stay in the CLI's
 // OnTrackApplication for now.
 
-const unit = z.string().min(1).describe("A unit code or name as `units` shows it (e.g. FIT2004), or a project ID.");
-const task = z.string().min(1).describe("A task abbreviation as `tasks` shows it (e.g. 1.1P), or a task definition ID.");
+const unit = z.string().min(1).describe("Unit ID, code, or name");
+const task = z.string().min(1).describe("Task abbreviation or ID");
 
 /** A project ID as typed, or the one project whose unit code or name matches. */
 export async function projectId(

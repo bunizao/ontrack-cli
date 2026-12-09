@@ -74,7 +74,7 @@ export async function test_remote_mcp_marks_only_chat_history_as_changing_state(
   // Reading a task's comments marks them read in OnTrack, so clients must ask first.
   const changing = tools.filter((tool) => tool.annotations?.readOnlyHint !== true);
   assert.deepEqual(changing.map((tool) => [tool.name, tool.annotations?.destructiveHint]), [["chat", false]]);
-  assert.deepEqual(Object.keys(tools.find((tool) => tool.name === "chats")?.inputSchema.properties ?? {}), ["unit"]);
+  assert.deepEqual(Object.keys(tools.find((tool) => tool.name === "chats")?.inputSchema.properties ?? {}), ["unit", "unread_only"]);
 }
 
 export async function test_remote_mcp_units_returns_the_project_list_as_json(): Promise<void> {
@@ -351,10 +351,16 @@ export async function test_remote_mcp_stateless_fast_path_matches_mcp_server_pro
   const pingBody = await (await post({ jsonrpc: "2.0", id: 2, method: "ping" })).json() as { result: Record<string, unknown> };
   assert.deepEqual(pingBody.result, {});
 
-  // tools/list matches SDK McpServer byte-for-byte over JSON
-  const sdkTools = JSON.parse(JSON.stringify((await (await connect({ version: "0.6.0-test" })).listTools()).tools));
-  const fastTools = (await (await post({ jsonrpc: "2.0", id: 3, method: "tools/list" })).json() as { result: { tools: unknown[] } }).result.tools;
-  assert.deepEqual(fastTools, sdkTools, "stateless fast-path tools/list must match McpServer exactly");
+  // tools/list matches SDK McpServer byte-for-byte except stripping redundant "$schema" noise
+  const sdkTools = JSON.parse(JSON.stringify((await (await connect({ version: "0.6.0-test" })).listTools()).tools)) as Array<{ inputSchema?: Record<string, unknown> }>;
+  const sdkWithoutSchema = sdkTools.map((tool) => {
+    if (!tool.inputSchema) return tool;
+    const { $schema: _drop, ...inputSchema } = tool.inputSchema;
+    return { ...tool, inputSchema };
+  });
+  const fastTools = (await (await post({ jsonrpc: "2.0", id: 3, method: "tools/list" })).json() as { result: { tools: Array<{ inputSchema?: Record<string, unknown> }> } }).result.tools;
+  assert.equal(fastTools.some((tool) => tool.inputSchema && "$schema" in tool.inputSchema), false, "fast-path tools/list must omit $schema noise");
+  assert.deepEqual(fastTools, sdkWithoutSchema, "stateless fast-path tools/list must match McpServer minus $schema");
 
   // Multi-turn tools/call reuses cached static projects + units while fetching volatile project detail live.
   const t1 = await (await post({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tasks", arguments: { unit: "FIT1061" } } })).json() as { result: CallToolResult };
@@ -712,6 +718,384 @@ export async function test_worker_inflight_project_read_cannot_undo_chat_invalid
   // 4. Subsequent `chats` summary read must observe unread=0, not stale cached unread=3!
   const freshChats = JSON.parse(text(await client.callTool({ name: "chats", arguments: { unit: "5183" } }))) as Array<{ unread_comments: number }>;
   assert.equal(freshChats[0]?.unread_comments, 0, "in-flight project read must never undo chat invalidation");
+}
+
+export async function test_remote_mcp_compacts_unit_tasks_chats_and_chat_without_data_loss(): Promise<void> {
+  const author = { id: 2, first_name: "Ada", last_name: "Tutor", email: "ada@example.invalid" };
+  const student = { id: 1, first_name: "Sam", last_name: "Student", email: "sam@example.invalid" };
+  const comments = [1, 2, 3, 4].map((id) => ({
+    id,
+    comment: `Message ${id}`,
+    has_attachment: id === 4,
+    type: "text",
+    is_new: id === 4,
+    reply_to_id: id === 4 ? 3 : null,
+    author: id % 2 === 0 ? author : student,
+    recipient: id % 2 === 0 ? student : author,
+    created_at: `2026-11-19T02:0${id}:00Z`,
+    recipient_read_time: null,
+  }));
+
+  const customService = () => new OnTrackService(
+    { current: { baseUrl: BASE_URL, username: "student" } },
+    new OnTrackClient(new HttpClient({
+      baseUrl: BASE_URL,
+      credentials: { username: "student", accessToken: "secret" },
+      fetch: async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname === "/api/projects") return Response.json(PROJECTS);
+        if (url.pathname === "/api/projects/5183") {
+          return Response.json({
+            id: 5183,
+            unit: { id: 15, code: "FIT1061", name: "AI", my_role: "Student", active: true },
+            target_grade: 3,
+            submitted_grade: null,
+            compile_portfolio: false,
+            portfolio_available: true,
+            uses_draft_learning_summary: false,
+            spec_con_days: 2,
+            tasks: [
+              { id: 21, task_definition_id: 27, status: "working_on_it", due_date: "2026-11-10", target_due_date: "2026-11-10", extensions: 0, times_assessed: 2, grade: null, quality_pts: -1, include_in_portfolio: true, num_new_comments: 3 },
+              { id: 22, task_definition_id: 28, status: "complete", due_date: "2026-11-20", submission_date: "2026-11-18", completion_date: "2026-11-19", extensions: 0, times_assessed: 1, grade: 0, quality_pts: 4, include_in_portfolio: true, num_new_comments: 0 },
+            ],
+          });
+        }
+        if (url.pathname === "/api/units/15") {
+          return Response.json({
+            id: 15,
+            code: "FIT1061",
+            name: "AI",
+            my_role: null,
+            description: "Artificial Intelligence",
+            grade_definitions: [{ id: "pass", value: 0, name: "Pass", abbreviation: "P" }],
+            task_definitions: [
+              { id: 27, abbreviation: "1.1P", name: "Search", description: "Implement BFS and DFS", target_grade: 0, start_date: "2026-11-01", target_date: "2026-11-10", due_date: "2026-11-10", is_graded: true, max_quality_pts: 5, has_task_sheet: true },
+              { id: 28, abbreviation: "1.2P", name: "Logic", target_grade: 0, start_date: "2026-11-05", target_date: "2026-11-20", due_date: "2026-11-20", has_task_sheet: true },
+              { id: 29, abbreviation: "2.1C", name: "Optional Bonus", description: "Unassigned extension task", target_grade: 1, due_date: "2026-11-25", has_task_sheet: true },
+            ],
+          });
+        }
+        if (url.pathname === "/api/projects/5183/task_def_id/27/comments") return Response.json(comments);
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    })),
+    createClock("2026-11-19T02:00:00Z"),
+  );
+
+  const client = await connect({ service: async () => customService() });
+
+  // 1. Compact deduplicated `unit`: single JSON line, no project.tasks or unit.task_definitions repetition
+  const unitRaw = text(await client.callTool({ name: "unit", arguments: { unit: "FIT1061" } }));
+  assert.equal(unitRaw.includes("\n  "), false, "MCP responses must use compact JSON");
+  const unitJson = JSON.parse(unitRaw) as {
+    project: Record<string, unknown>;
+    unit: Record<string, unknown>;
+    tasks: Array<Record<string, unknown>>;
+    task_definitions?: Array<Record<string, unknown>>;
+  };
+  assert.equal("tasks" in unitJson.project, false, "unit MCP response must not duplicate project.tasks");
+  assert.equal("task_definitions" in unitJson.unit, false, "unit MCP response must not duplicate unit.task_definitions");
+  assert.equal(unitJson.unit.code, "FIT1061");
+  assert.equal(unitJson.unit.my_role, "Student", "project.unit.my_role must be preserved when unit detail omits it");
+  assert.equal(unitJson.unit.description, "Artificial Intelligence");
+  assert.equal(unitJson.tasks.length, 2);
+  const firstTask = unitJson.tasks[0]!;
+  assert.equal(firstTask.abbreviation, "1.1P");
+  assert.equal(firstTask.description, "Implement BFS and DFS", "task definition description must merge into task");
+  assert.equal(firstTask.is_graded, true, "task definition is_graded must merge into task");
+  assert.equal(firstTask.max_quality_pts, 5, "task definition max_quality_pts must merge into task");
+  assert.equal(firstTask.is_overdue, true, "overdue flag must be preserved when true");
+  assert.equal(firstTask.due_date, "2026-11-10");
+  assert.equal(firstTask.target_date, "2026-11-10", "distinct non-null target_date must remain preserved");
+  assert.equal(firstTask.target_due_date, "2026-11-10", "distinct non-null target_due_date must remain preserved");
+  assert.equal(firstTask.deadline, "2026-11-12");
+  assert.equal(firstTask.times_assessed, 2);
+  assert.equal("grade_label" in firstTask, false, "default '-' grade_label must be omitted");
+  assert.equal("extensions" in firstTask, false, "zero extensions must be omitted");
+  assert.equal("quality_pts" in firstTask, false, "sentinel -1 quality_pts must be omitted");
+  const secondTask = unitJson.tasks[1]!;
+  assert.equal(secondTask.grade, 0, "valid grade 0 (Pass) must be preserved");
+  assert.equal(secondTask.quality_pts, 4);
+  assert.equal("is_overdue" in secondTask, false, "false is_overdue default must be omitted");
+  assert.equal(unitJson.task_definitions?.length, 1, "unassigned task definitions must be preserved");
+  assert.equal(unitJson.task_definitions?.[0]?.abbreviation, "2.1C");
+  assert.equal(unitJson.task_definitions?.[0]?.description, "Unassigned extension task");
+
+  // 2. `chats` with unread_only filter
+  const unreadOnly = JSON.parse(text(await client.callTool({ name: "chats", arguments: { unit: "FIT1061", unread_only: true } }))) as Array<{ task: string; unread_comments: number }>;
+  assert.deepEqual(unreadOnly.map((row) => [row.task, row.unread_comments]), [["1.1P", 3]]);
+
+  // 3. `chat` with people deduplication + limit slicing
+  const chatPayload = JSON.parse(text(await client.callTool({ name: "chat", arguments: { unit: "FIT1061", task: "1.1P", limit: 2 } }))) as {
+    people: Record<string, string>;
+    total: number;
+    shown: number;
+    comments: Array<Record<string, unknown>>;
+  };
+  assert.equal(chatPayload.total, 4);
+  assert.equal(chatPayload.shown, 2);
+  assert.equal(chatPayload.comments.length, 2);
+  assert.equal(chatPayload.people["1"], "Sam Student <sam@example.invalid>");
+  assert.equal(chatPayload.people["2"], "Ada Tutor <ada@example.invalid>");
+  assert.equal(chatPayload.comments[0]?.id, 3);
+  assert.equal("is_new" in chatPayload.comments[0]!, false);
+  assert.equal("has_attachment" in chatPayload.comments[0]!, false);
+  assert.equal(chatPayload.comments[1]?.id, 4);
+  assert.equal(chatPayload.comments[1]?.is_new, true);
+  assert.equal(chatPayload.comments[1]?.has_attachment, true);
+  assert.equal(chatPayload.comments[1]?.reply_to_id, 3);
+}
+
+export async function test_remote_mcp_task_sheet_cleans_markdown_and_supports_outline_section_and_pages(): Promise<void> {
+  const cache = new WorkerReadCache();
+  const namespace = await cacheNamespace(BASE_URL, "student", "owner-token");
+  let aiCalls = 0;
+  const noisyMarkdown = [
+    "# 1.1P Search\u200B",
+    "##### +",
+    "",
+    "## Overview",
+    "Solve the\u00A0maze problem.",
+    "![diagram](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=)",
+    "",
+    "",
+    "",
+    "```python",
+    "# Not a heading",
+    "x =   1   +   2",
+    "```",
+    "<!-- PAGE_BREAK -->",
+    "## Submission Checklist",
+    "",
+    "",
+    "Upload report.pdf and main.py.",
+  ].join("\n");
+
+  const makeCachedService = () => new CachedWorkerService(
+    { current: { baseUrl: BASE_URL, username: "student" } },
+    new OnTrackClient(new HttpClient({
+      baseUrl: BASE_URL,
+      credentials: { username: "student", accessToken: "secret" },
+      fetch: async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname === "/api/projects") return Response.json(PROJECTS);
+        if (url.pathname === "/api/projects/5183") {
+          return Response.json({ ...PROJECTS[0], tasks: [{ id: 21, task_definition_id: 27, status: "not_started" }] });
+        }
+        if (url.pathname === "/api/units/15") {
+          return Response.json({
+            id: 15,
+            code: "FIT1061",
+            name: "AI",
+            task_definitions: [{ id: 27, abbreviation: "1.1P", name: "Search", has_task_sheet: true }],
+          });
+        }
+        if (url.pathname === "/api/units/15/task_definitions/27/task_pdf") {
+          return new Response(PDF, { headers: { "Content-Type": "application/pdf", "Content-Disposition": "attachment; filename=FIT1061-1.1P.pdf" } });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    })),
+    createClock("2026-11-19T02:00:00Z"),
+    cache,
+    namespace,
+  );
+
+  const client = await connect({
+    service: async () => makeCachedService(),
+    cache,
+    ai: {
+      async toMarkdown() {
+        aiCalls += 1;
+        return { format: "markdown", data: noisyMarkdown };
+      },
+    },
+  });
+
+  // 1. Full read cleans artifacts while preserving code fence spaces.
+  const full = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P" } }) as CallToolResult;
+  const fullMd = (full.content[1] as { type: "text"; text: string }).text;
+  assert.equal(aiCalls, 1);
+  assert.doesNotMatch(fullMd, /PAGE_BREAK|##### \+|\u200B|data:image|\n{3,}/u);
+  assert.match(fullMd, /\[(?:inline image omitted|image: diagram)\]/u);
+  assert.match(fullMd, /Solve the\u00A0maze problem\./u, "NBSP must remain intact");
+  assert.match(fullMd, /x =   1   \+   2/u, "spaces inside code fences must be preserved");
+
+  // 2. Follow-up outline, section, and pages calls reuse cached conversion with 0 extra AI calls.
+  const outline = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", outline: true } }) as CallToolResult;
+  const outlineMd = (outline.content[1] as { type: "text"; text: string }).text;
+  assert.equal(aiCalls, 1);
+  assert.match(outlineMd, /Overview/u);
+  assert.match(outlineMd, /Submission Checklist/u);
+  assert.doesNotMatch(outlineMd, /Not a heading/u, "comments inside code fences must not appear in outline");
+
+  const section = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", section: "submission" } }) as CallToolResult;
+  const sectionMd = (section.content[1] as { type: "text"; text: string }).text;
+  assert.equal(aiCalls, 1);
+  assert.match(sectionMd, /Upload report\.pdf and main\.py\./u);
+  assert.doesNotMatch(sectionMd, /Solve the maze/u);
+
+  const page2 = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", pages: "2" } }) as CallToolResult;
+  const page2Md = (page2.content[1] as { type: "text"; text: string }).text;
+  assert.equal(aiCalls, 1);
+  assert.match(page2Md, /page 2 of 2/u);
+  assert.match(page2Md, /Upload report\.pdf/u);
+  assert.doesNotMatch(page2Md, /Solve the maze/u);
+
+  // 3. Invalid combination & unknown section return actionable tool errors.
+  const badCombo = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", outline: true, section: "Overview" } });
+  assert.equal(badCombo.isError, true);
+  assert.match(text(badCombo), /--outline cannot be combined/u);
+
+  const missingSection = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", section: "Rubric" } });
+  assert.equal(missingSection.isError, true);
+  assert.match(text(missingSection), /Available sections:.*Overview.*Submission Checklist/u);
+
+  // 4. Legacy pre-cleaned edge cache entries (without markdown/pageTexts) are lazily cleaned on read.
+  const edgeStore = new Map<string, Response>();
+  const legacyNs = await cacheNamespace(BASE_URL, "student", "legacy-edge-owner");
+  edgeStore.set(
+    `https://ontrack-mcp-cache.internal/v1/sheets/${legacyNs}/15/27`,
+    new Response(JSON.stringify({
+      content: [{ type: "text", text: "##### +\n## Overview\nPage\u200B one\n\n\n\n<!-- PAGE_BREAK -->\n## Submit\nPage two" }],
+      verifiedProjects: [5183],
+    }), { headers: { "content-type": "application/json" } }),
+  );
+  const edgeCache = {
+    async match(key: string) { return edgeStore.get(key)?.clone(); },
+    async put(key: string, response: Response) { edgeStore.set(key, response.clone()); },
+  };
+  const legacyWorkerCache = new WorkerReadCache({ edgeCache });
+  const upgraded = await legacyWorkerCache.getTaskSheet(legacyNs, 15, 27);
+  assert.ok(upgraded?.markdown);
+  assert.doesNotMatch(upgraded.markdown, /##### \+|PAGE_BREAK|\u200B|\n{3,}/u);
+  assert.deepEqual(upgraded.pageTexts, ["## Overview\nPage one", "## Submit\nPage two"]);
+  assert.equal(upgraded.paginated, true);
+}
+
+export async function test_remote_mcp_task_sheet_preserves_opening_h1_and_reports_unavailable_pagination(): Promise<void> {
+  const cache = new WorkerReadCache();
+  const namespace = await cacheNamespace(BASE_URL, "student", "unpaginated-owner");
+  let aiCalls = 0;
+  const unpaginatedMarkdown = [
+    "# Overview",
+    "Read the opening H1 section with `code   spaces` preserved.",
+    "",
+    "## Submission",
+    "Upload solution.py.",
+  ].join("\n");
+
+  const makeCachedService = () => new CachedWorkerService(
+    { current: { baseUrl: BASE_URL, username: "student" } },
+    new OnTrackClient(new HttpClient({
+      baseUrl: BASE_URL,
+      credentials: { username: "student", accessToken: "secret" },
+      fetch: async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname === "/api/projects") return Response.json(PROJECTS);
+        if (url.pathname === "/api/projects/5183") {
+          return Response.json({ ...PROJECTS[0], tasks: [{ id: 21, task_definition_id: 27, status: "not_started" }] });
+        }
+        if (url.pathname === "/api/units/15") {
+          return Response.json({
+            id: 15,
+            code: "FIT1061",
+            name: "AI",
+            task_definitions: [{ id: 27, abbreviation: "1.1P", name: "Search", has_task_sheet: true }],
+          });
+        }
+        if (url.pathname === "/api/units/15/task_definitions/27/task_pdf") {
+          return new Response(PDF, { headers: { "Content-Type": "application/pdf", "Content-Disposition": "attachment; filename=FIT1061-1.1P.pdf" } });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    })),
+    createClock("2026-11-19T02:00:00Z"),
+    cache,
+    namespace,
+  );
+
+  const client = await connect({
+    service: async () => makeCachedService(),
+    cache,
+    ai: {
+      async toMarkdown() {
+        aiCalls += 1;
+        return { format: "markdown", data: unpaginatedMarkdown };
+      },
+    },
+  });
+
+  // 1. Opening H1 `# Overview` must appear in outline and be selectable via `section: "Overview"`.
+  const outline = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", outline: true } }) as CallToolResult;
+  assert.notEqual(outline.isError, true);
+  const outlineText = (outline.content[1] as { type: "text"; text: string }).text;
+  assert.match(outlineText, /- Overview/u, "Worker outline must not hide a real opening H1");
+  assert.match(outlineText, /  - Submission/u);
+
+  const overview = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", section: "Overview" } }) as CallToolResult;
+  assert.notEqual(overview.isError, true);
+  const overviewText = (overview.content[1] as { type: "text"; text: string }).text;
+  assert.match(overviewText, /# Overview\nRead the opening H1 section with `code   spaces` preserved\./u);
+
+  // 2. Requesting `pages: "1"` when converter emitted NO page boundaries must return an explicit error,
+  // never silently returning the entire unpaginated sheet.
+  const pageAttempt = await client.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", pages: "1" } });
+  assert.equal(pageAttempt.isError, true);
+  assert.match(text(pageAttempt), /Page-range slicing is unavailable/u);
+  assert.equal(aiCalls, 1, "known unpaginated sheet should not reconvert redundantly");
+
+  // 3. A legacy cached sheet without `paginated` metadata reconverts once when `pages` is requested.
+  const legacyCache = new WorkerReadCache();
+  const legacyNs = await cacheNamespace(BASE_URL, "student", "legacy-reconvert-owner");
+  legacyCache.setTaskSheet(legacyNs, 15, 27, {
+    content: [{ type: "text", text: "Old stripped content without page markers" }],
+    markdown: "Old stripped content without page markers",
+    verifiedProjects: [5183],
+  });
+  let reconvertAiCalls = 0;
+  const legacyClient = await connect({
+    service: async () => new CachedWorkerService(
+      { current: { baseUrl: BASE_URL, username: "student" } },
+      new OnTrackClient(new HttpClient({
+        baseUrl: BASE_URL,
+        credentials: { username: "student", accessToken: "secret" },
+        fetch: async (input) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (url.pathname === "/api/projects") return Response.json(PROJECTS);
+          if (url.pathname === "/api/projects/5183") {
+            return Response.json({ ...PROJECTS[0], tasks: [{ id: 21, task_definition_id: 27, status: "not_started" }] });
+          }
+          if (url.pathname === "/api/units/15") {
+            return Response.json({
+              id: 15,
+              code: "FIT1061",
+              name: "AI",
+              task_definitions: [{ id: 27, abbreviation: "1.1P", name: "Search", has_task_sheet: true }],
+            });
+          }
+          if (url.pathname === "/api/units/15/task_definitions/27/task_pdf") {
+            return new Response(PDF, { headers: { "Content-Type": "application/pdf", "Content-Disposition": "attachment; filename=FIT1061-1.1P.pdf" } });
+          }
+          return Response.json({ error: "not found" }, { status: 404 });
+        },
+      })),
+      createClock("2026-11-19T02:00:00Z"),
+      legacyCache,
+      legacyNs,
+    ),
+    cache: legacyCache,
+    ai: {
+      async toMarkdown() {
+        reconvertAiCalls += 1;
+        return { format: "markdown", data: "Page 1 body\n<!-- PAGE_BREAK -->\nPage 2 body" };
+      },
+    },
+  });
+  const page2 = await legacyClient.callTool({ name: "task_sheet", arguments: { unit: "FIT1061", task: "1.1P", pages: "2" } }) as CallToolResult;
+  assert.notEqual(page2.isError, true);
+  assert.equal(reconvertAiCalls, 1, "legacy cache entry without pagination metadata must reconvert once when pages is requested");
+  assert.match((page2.content[1] as { type: "text"; text: string }).text, /Page 2 body/u);
 }
 
 export async function test_worker_cross_isolate_durable_epoch_invalidates_reads_and_edge_cache(): Promise<void> {

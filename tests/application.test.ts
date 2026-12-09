@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1878,6 +1879,296 @@ export async function test_disk_sheet_cache_logout_clear_all_blocks_delayed_writ
     releasePostWrite();
     await staleSet;
     assert.equal((await readdir(join(cacheDir, "sheets"))).length, 0, "post-write check must remove stale sheet file");
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+}
+
+export async function test_application_task_read_supports_outline_section_and_pages_from_warm_cache(): Promise<void> {
+  const cacheDir = await mkdtemp(join(tmpdir(), "ontrack-slice-cache-"));
+  const hits: string[] = [];
+  const pdf = textPdf(["## Overview", "Read the spec carefully", "## Grading", "Pass criteria"]);
+  const makeHttp = () => new HttpClient({
+    baseUrl: "https://school.example.edu",
+    credentials: { username: "student", accessToken: "secret" },
+    fetch: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      hits.push(url.pathname);
+      if (url.pathname === "/api/projects") {
+        return Response.json([{ id: 5183, unit: { id: 15, code: "FIT1061", name: "AI", active: true } }]);
+      }
+      if (url.pathname === "/api/projects/5183") {
+        return Response.json({
+          id: 5183,
+          unit: { id: 15, code: "FIT1061", name: "AI" },
+          tasks: [{ id: 21, task_definition_id: 27, status: "working_on_it" }],
+        });
+      }
+      if (url.pathname === "/api/units/15") {
+        return Response.json({
+          id: 15,
+          code: "FIT1061",
+          name: "AI",
+          task_definitions: [{ id: 27, abbreviation: "1.1P", name: "Search", has_task_sheet: true }],
+        });
+      }
+      if (url.pathname === "/api/units/15/task_definitions/27/task_pdf") {
+        return new Response(Buffer.from(pdf), {
+          headers: { "Content-Type": "application/pdf", "Content-Disposition": "attachment; filename=FIT1061-1.1P.pdf" },
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    },
+  });
+  const cache = new ReadCache({ cacheDir });
+  const makeApp = () => new OnTrackApplication(
+    { current: session("student") },
+    new OnTrackClient(makeHttp()),
+    createClock("2026-07-28T04:00:00Z"),
+    undefined,
+    { cache },
+  );
+  try {
+    // Cold pass warms disk cache (including pageRanges metadata).
+    const cold = makeApp();
+    const pid = await cold.resolveProject("FIT1061");
+    await cold.taskRead(pid, "1.1P");
+
+    // Warm follow-up reads with --outline and --pages hit disk cache with ZERO HTTP calls.
+    hits.splice(0);
+    const warm = makeApp();
+    const pid2 = await warm.resolveProject("FIT1061");
+    const outline = await warm.taskRead(pid2, "1.1P", { outline: true }) as { markdown: string };
+    const page1 = await warm.taskRead(pid2, "1.1P", { pages: "1" }) as { markdown: string };
+    assert.equal(hits.length, 0, "warm sliced taskRead must require zero HTTP calls");
+    assert.match(outline.markdown, /FIT1061 1\.1P Task Sheet — Outline \(1 page/u);
+    assert.match(page1.markdown, /# FIT1061 1\.1P Task Sheet \(page 1 of 1\)/u);
+    assert.match(page1.markdown, /Read the spec carefully/u);
+
+    // Out-of-range page & invalid option combo fail cleanly.
+    await assert.rejects(warm.taskRead(pid2, "1.1P", { pages: "2" }), (error) => error instanceof CliError && error.category === "usage");
+    await assert.rejects(warm.taskRead(pid2, "1.1P", { outline: true, section: "Overview" }), (error) => error instanceof CliError && error.category === "usage");
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+}
+
+export async function test_application_lazily_cleans_legacy_uncached_markdown_sheet_without_network(): Promise<void> {
+  const cacheDir = await mkdtemp(join(tmpdir(), "ontrack-legacy-sheet-"));
+  const baseUrl = "https://school.example.edu";
+  const username = "student";
+  let networkHits = 0;
+  const http = new HttpClient({
+    baseUrl,
+    credentials: { username, accessToken: "secret" },
+    fetch: async () => {
+      networkHits += 1;
+      throw new Error("legacy cached sheet must be cleaned locally without network re-download");
+    },
+  });
+  const cache = new ReadCache({ cacheDir });
+  try {
+    // Seed projects + unit + a legacy pre-PR-#15 uncleaned sheet file (no `cleaned` or `pageRanges` fields).
+    await cache.setProjects(baseUrl, username, false, [{
+      id: 5183,
+      unit: { id: 15, code: "FIT1061", name: "AI", my_role: "Student", start_date: null, end_date: null, active: true, allow_flexible_dates: null },
+      target_grade: null,
+      portfolio_available: null,
+      user_id: null,
+      unit_id: 15,
+    }]);
+    await cache.setUnit(baseUrl, username, {
+      id: 15,
+      code: "FIT1061",
+      name: "AI",
+      my_role: "Student",
+      start_date: null,
+      end_date: null,
+      active: true,
+      allow_flexible_dates: null,
+      description: null,
+      grade_definitions: [],
+      task_definitions: [{
+        id: 27,
+        abbreviation: "P1",
+        name: "Search",
+        description: null,
+        target_grade: null,
+        start_date: null,
+        target_date: null,
+        due_date: null,
+        is_graded: null,
+        max_quality_pts: null,
+        has_task_sheet: true,
+        has_task_resources: false,
+        upload_requirements: [],
+        grade_due_dates: {},
+        grade_start_dates: {},
+      }],
+    });
+    const sheetHash = createHash("sha256").update([baseUrl, username, "15", "27"].join("\0")).digest("hex");
+    await mkdir(join(cacheDir, "sheets"), { recursive: true });
+    const legacyEpoch = await cache.readOrInitEpoch(baseUrl, username);
+    const legacyHeader = `<!-- ontrack-sheet-cache:1 ${JSON.stringify({ fetchedAt: Date.now(), epoch: legacyEpoch, pages: 2, verifiedProjects: [5183] })} -->`;
+    const legacyBody = [
+      "# FIT1061 P1 Task Sheet",
+      "",
+      "##### +",
+      "## Overview",
+      "Solve the\u200B problem.",
+      "",
+      "",
+      "<!-- PAGE_BREAK -->",
+      "## Submission",
+      "Upload report.pdf.",
+    ].join("\n");
+    await writeFile(join(cacheDir, "sheets", `${sheetHash}.md`), `${legacyHeader}\n${legacyBody}\n`, "utf8");
+
+    const app = new OnTrackApplication(
+      { current: session(username) },
+      new OnTrackClient(http),
+      createClock("2026-07-28T04:00:00Z"),
+      undefined,
+      { cache },
+    );
+
+    const full = await app.taskRead(5183, "P1") as { markdown: string };
+    assert.doesNotMatch(full.markdown, /##### \+|PAGE_BREAK|\u200B|\n{3,}/u);
+    assert.match(full.markdown, /## Overview\nSolve the problem\./u);
+    assert.match(full.markdown, /## Submission\nUpload report\.pdf\./u);
+
+    const outline = await app.taskRead(5183, "P1", { outline: true }) as { markdown: string };
+    assert.match(outline.markdown, /- Overview/u);
+    assert.match(outline.markdown, /- Submission/u);
+    assert.doesNotMatch(outline.markdown, /\+/u);
+
+    const page2 = await app.taskRead(5183, "P1", { pages: "2" }) as { markdown: string };
+    assert.match(page2.markdown, /page 2 of 2/u);
+    assert.match(page2.markdown, /Upload report\.pdf\./u);
+    assert.doesNotMatch(page2.markdown, /Solve the problem/u);
+
+    assert.equal(networkHits, 0, "legacy sheet cache upgrade must not force a network request");
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+}
+
+export async function test_application_retriggers_pdf_conversion_for_legacy_unpaginated_sheet_when_pages_requested(): Promise<void> {
+  const cacheDir = await mkdtemp(join(tmpdir(), "ontrack-legacy-unpaginated-"));
+  const baseUrl = "https://school.example.edu";
+  const username = "student";
+  const pdf = textPdf(["Freshly reconverted page 1"]);
+  let sawConditionalHeader = false;
+  let pdfDownloads = 0;
+  const http = new HttpClient({
+    baseUrl,
+    credentials: { username, accessToken: "secret" },
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/api/projects/5183") {
+        return Response.json({
+          id: 5183,
+          unit: { id: 15, code: "FIT1061", name: "AI" },
+          tasks: [{ id: 21, task_definition_id: 27, status: "working_on_it" }],
+        });
+      }
+      if (url.pathname === "/api/units/15") {
+        return Response.json({
+          id: 15,
+          code: "FIT1061",
+          name: "AI",
+          task_definitions: [{ id: 27, abbreviation: "P1", name: "Search", has_task_sheet: true }],
+        });
+      }
+      if (url.pathname === "/api/units/15/task_definitions/27/task_pdf") {
+        if (request.headers.get("If-None-Match")) {
+          sawConditionalHeader = true;
+          return new Response(null, { status: 304, headers: { ETag: '"legacy-v1"' } });
+        }
+        pdfDownloads += 1;
+        return new Response(Buffer.from(pdf), {
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": "attachment; filename=FIT1061-P1.pdf",
+            ETag: '"legacy-v1"',
+          },
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    },
+  });
+  const cache = new ReadCache({ cacheDir });
+  try {
+    // Seed a legacy pre-PR-#15 multi-page cached sheet (pages: 2, ETag set, NO cleaned flag, NO PAGE_BREAK markers).
+    await cache.setProjects(baseUrl, username, false, [{
+      id: 5183,
+      unit: { id: 15, code: "FIT1061", name: "AI", my_role: "Student", start_date: null, end_date: null, active: true, allow_flexible_dates: null },
+      target_grade: null,
+      portfolio_available: null,
+      user_id: null,
+      unit_id: 15,
+    }]);
+    await cache.setUnit(baseUrl, username, {
+      id: 15,
+      code: "FIT1061",
+      name: "AI",
+      my_role: "Student",
+      start_date: null,
+      end_date: null,
+      active: true,
+      allow_flexible_dates: null,
+      description: null,
+      grade_definitions: [],
+      task_definitions: [{
+        id: 27,
+        abbreviation: "P1",
+        name: "Search",
+        description: null,
+        target_grade: null,
+        start_date: null,
+        target_date: null,
+        due_date: null,
+        is_graded: null,
+        max_quality_pts: null,
+        has_task_sheet: true,
+        has_task_resources: false,
+        upload_requirements: [],
+        grade_due_dates: {},
+        grade_start_dates: {},
+      }],
+    });
+    const sheetHash = createHash("sha256").update([baseUrl, username, "15", "27"].join("\0")).digest("hex");
+    await mkdir(join(cacheDir, "sheets"), { recursive: true });
+    const legacyEpoch = await cache.readOrInitEpoch(baseUrl, username);
+    const legacyHeader = `<!-- ontrack-sheet-cache:1 ${JSON.stringify({ fetchedAt: 0, epoch: legacyEpoch, pages: 2, etag: '"legacy-v1"', verifiedProjects: [5183] })} -->`;
+    await writeFile(
+      join(cacheDir, "sheets", `${sheetHash}.md`),
+      `${legacyHeader}\n# FIT1061 P1 Task Sheet\n\nLegacy unpaginated multi-page body.\n`,
+      "utf8",
+    );
+
+    const app = new OnTrackApplication(
+      { current: session(username) },
+      new OnTrackClient(http),
+      createClock("2026-07-28T04:00:00Z"),
+      undefined,
+      { cache },
+    );
+
+    // A non-paginated read may revalidate 304 and rewrite the legacy cache without clobbering pagination state.
+    const full = await app.taskRead(5183, "P1") as { markdown: string };
+    assert.equal(sawConditionalHeader, true, "non-paginated stale read can revalidate with 304");
+    assert.equal(pdfDownloads, 0);
+    assert.match(full.markdown, /Legacy unpaginated multi-page body/u);
+
+    // Requesting --pages on that unpaginated multi-page cache must bypass both fresh cache AND 304
+    // and download + reconvert the PDF fresh.
+    sawConditionalHeader = false;
+    const page1 = await app.taskRead(5183, "P1", { pages: "1" }) as { markdown: string };
+    assert.equal(sawConditionalHeader, false, "legacy unpaginated cache must bypass If-None-Match 304 on --pages");
+    assert.equal(pdfDownloads, 1, "legacy unpaginated cache must download and reconvert PDF fresh");
+    assert.match(page1.markdown, /Freshly reconverted page 1/u);
   } finally {
     await rm(cacheDir, { recursive: true, force: true });
   }

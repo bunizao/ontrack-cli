@@ -3,6 +3,7 @@ import type { CliApplication } from "./cli-app.js";
 import type { OnTrackClient } from "./ontrack.js";
 import { assertOutputAvailable, writeDownloadedFile, writeResourceArchive } from "./resources.js";
 import { CliError } from "./errors.js";
+import { sliceTaskSheetMarkdown, type TaskReadSliceOptions } from "./markdown-slice.js";
 import type { ReadCache, SheetCacheWrite } from "./read-cache.js";
 import { projectSummaryToJson } from "./serialize.js";
 import type { Clock } from "./time.js";
@@ -314,28 +315,62 @@ export class OnTrackApplication extends OnTrackService implements CliApplication
     };
   }
 
-  async taskRead(projectId: number, task: string): Promise<unknown> {
+  async taskRead(projectId: number, task: string, options?: TaskReadSliceOptions): Promise<unknown> {
+    if (options?.outline && (options.section || options.pages)) {
+      throw new CliError("usage", "--outline cannot be combined with --section or --pages.");
+    }
     const cache = this.cache;
     const reader = this.readCache;
     const { baseUrl, username } = this.sessionState.current;
+    const formatOutput = (
+      unitId: number,
+      taskDefinitionId: number,
+      abbreviation: string,
+      unitCode: string,
+      pages: number,
+      markdown: string,
+      pageTexts?: readonly string[],
+    ) => ({
+      project_id: projectId,
+      unit_id: unitId,
+      task_definition_id: taskDefinitionId,
+      task: abbreviation,
+      pages,
+      markdown: sliceTaskSheetMarkdown(markdown, options, {
+        title: `${unitCode} ${abbreviation} Task Sheet`,
+        pages,
+        pageTexts,
+        hasWrapperTitle: true,
+        paginated: pages <= 1 || (pageTexts !== undefined && pageTexts.length > 1),
+      }),
+    });
+    const pageTextsFromRanges = (
+      markdown: string,
+      pageRanges?: readonly (readonly [number, number])[],
+    ): readonly string[] | undefined => pageRanges?.map(([start, end]) => markdown.slice(start, end));
+    const wantsPages = Boolean(options?.pages?.trim());
+
     if (reader && this.canUseCacheFor(baseUrl, username)) {
       // Zero-RTT fast path: if unit metadata + converted sheet Markdown are both cached
       // and this project was previously verified for that task definition, skip all network + PDF work.
+      // Legacy cached sheets lacking pagination metadata (`paginated === undefined`) bypass cache when `--pages` is requested.
       const knownUnitId = await this.resolveKnownUnitId(projectId);
       if (knownUnitId !== undefined) {
         const cachedUnit = await reader.getUnit(baseUrl, username, knownUnitId);
         const definition = cachedUnit ? findUnitTaskDefinition(cachedUnit, task) : undefined;
         if (cachedUnit && definition && definition.has_task_sheet !== false) {
           const cachedSheet = await reader.getSheet(baseUrl, username, cachedUnit.id, definition.id);
-          if (cachedSheet?.fresh && cachedSheet.verifiedProjects.includes(projectId)) {
-            return {
-              project_id: projectId,
-              unit_id: cachedUnit.id,
-              task_definition_id: definition.id,
-              task: definition.abbreviation,
-              pages: cachedSheet.pages,
-              markdown: cachedSheet.markdown,
-            };
+          const needsPageReconvert = wantsPages && cachedSheet?.paginated === undefined;
+          if (cachedSheet?.fresh && cachedSheet.verifiedProjects.includes(projectId) && !needsPageReconvert) {
+            return formatOutput(
+              cachedUnit.id,
+              definition.id,
+              definition.abbreviation,
+              cachedUnit.code,
+              cachedSheet.pages,
+              cachedSheet.markdown,
+              pageTextsFromRanges(cachedSheet.markdown, cachedSheet.pageRanges),
+            );
           }
         }
       }
@@ -366,26 +401,29 @@ export class OnTrackApplication extends OnTrackService implements CliApplication
 
     if (reader && this.canUseCacheFor(baseUrl, username)) {
       const cachedSheet = await reader.getSheet(baseUrl, username, snapshot.unit.id, selected.definition.id);
-      if (cachedSheet?.fresh) {
+      const needsPageReconvert = wantsPages && cachedSheet?.paginated === undefined;
+      if (cachedSheet?.fresh && !needsPageReconvert) {
         if (!cachedSheet.verifiedProjects.includes(projectId)) {
           await writeSheet(reader, snapshot.unit.id, selected.definition.id, {
             pages: cachedSheet.pages,
             markdown: cachedSheet.markdown,
+            pageRanges: cachedSheet.paginated ? cachedSheet.pageRanges : undefined,
             etag: cachedSheet.etag,
             lastModified: cachedSheet.lastModified,
             verifiedProjects: [...cachedSheet.verifiedProjects, projectId],
           });
         }
-        return {
-          project_id: projectId,
-          unit_id: snapshot.unit.id,
-          task_definition_id: selected.definition.id,
-          task: selected.abbreviation,
-          pages: cachedSheet.pages,
-          markdown: cachedSheet.markdown,
-        };
+        return formatOutput(
+          snapshot.unit.id,
+          selected.definition.id,
+          selected.abbreviation,
+          snapshot.unit.code,
+          cachedSheet.pages,
+          cachedSheet.markdown,
+          pageTextsFromRanges(cachedSheet.markdown, cachedSheet.pageRanges),
+        );
       }
-      if (cachedSheet && (cachedSheet.etag || cachedSheet.lastModified)) {
+      if (cachedSheet && (cachedSheet.etag || cachedSheet.lastModified) && !needsPageReconvert) {
         const conditional = await this.client.downloadTaskSheetConditional(snapshot.unit.id, selected.definition.id, {
           ...(cachedSheet.etag ? { etag: cachedSheet.etag } : {}),
           ...(cachedSheet.lastModified ? { lastModified: cachedSheet.lastModified } : {}),
@@ -394,63 +432,69 @@ export class OnTrackApplication extends OnTrackService implements CliApplication
           await writeSheet(reader, snapshot.unit.id, selected.definition.id, {
             pages: cachedSheet.pages,
             markdown: cachedSheet.markdown,
+            pageRanges: cachedSheet.paginated ? cachedSheet.pageRanges : undefined,
             etag: conditional.etag ?? cachedSheet.etag,
             lastModified: conditional.lastModified ?? cachedSheet.lastModified,
             verifiedProjects: [...cachedSheet.verifiedProjects, projectId],
           });
-          return {
-            project_id: projectId,
-            unit_id: snapshot.unit.id,
-            task_definition_id: selected.definition.id,
-            task: selected.abbreviation,
-            pages: cachedSheet.pages,
-            markdown: cachedSheet.markdown,
-          };
+          return formatOutput(
+            snapshot.unit.id,
+            selected.definition.id,
+            selected.abbreviation,
+            snapshot.unit.code,
+            cachedSheet.pages,
+            cachedSheet.markdown,
+            pageTextsFromRanges(cachedSheet.markdown, cachedSheet.pageRanges),
+          );
         }
         if (placeholderFile(conditional.filename)) throw new CliError("upstream_api", `Task ${selected.abbreviation} has no task sheet.`);
         if (conditional.contentType !== "application/pdf" || !isPdf(conditional.bytes)) {
           throw new CliError("upstream_contract", "OnTrack returned an invalid task sheet PDF");
         }
-        const { pdfToMarkdown } = await import("./pdf.js");
-        const document = await pdfToMarkdown(conditional.bytes, `${snapshot.unit.code} ${selected.abbreviation} Task Sheet`);
+        const { pdfToMarkdownDocument } = await import("./pdf.js");
+        const document = await pdfToMarkdownDocument(conditional.bytes, `${snapshot.unit.code} ${selected.abbreviation} Task Sheet`);
         await writeSheet(reader, snapshot.unit.id, selected.definition.id, {
           pages: document.pages,
           markdown: document.markdown,
+          pageRanges: document.pageRanges,
           etag: conditional.etag,
           lastModified: conditional.lastModified,
           verifiedProjects: [...cachedSheet.verifiedProjects, projectId],
         });
-        return {
-          project_id: projectId,
-          unit_id: snapshot.unit.id,
-          task_definition_id: selected.definition.id,
-          task: selected.abbreviation,
-          pages: document.pages,
-          markdown: document.markdown,
-        };
+        return formatOutput(
+          snapshot.unit.id,
+          selected.definition.id,
+          selected.abbreviation,
+          snapshot.unit.code,
+          document.pages,
+          document.markdown,
+          document.pageTexts,
+        );
       }
     }
 
     const download = await this.downloadTaskSheet(snapshot, selected);
-    const { pdfToMarkdown } = await import("./pdf.js");
-    const document = await pdfToMarkdown(download.bytes, `${snapshot.unit.code} ${selected.abbreviation} Task Sheet`);
+    const { pdfToMarkdownDocument } = await import("./pdf.js");
+    const document = await pdfToMarkdownDocument(download.bytes, `${snapshot.unit.code} ${selected.abbreviation} Task Sheet`);
     if (cache) {
       await writeSheet(cache, snapshot.unit.id, selected.definition.id, {
         pages: document.pages,
         markdown: document.markdown,
+        pageRanges: document.pageRanges,
         etag: download.etag,
         lastModified: download.lastModified,
         verifiedProjects: [projectId],
       });
     }
-    return {
-      project_id: projectId,
-      unit_id: snapshot.unit.id,
-      task_definition_id: selected.definition.id,
-      task: selected.abbreviation,
-      pages: document.pages,
-      markdown: document.markdown,
-    };
+    return formatOutput(
+      snapshot.unit.id,
+      selected.definition.id,
+      selected.abbreviation,
+      snapshot.unit.code,
+      document.pages,
+      document.markdown,
+      document.pageTexts,
+    );
   }
 
   async prepareTaskSubmission(projectId: number, task: string, options: TaskSubmissionOptions): Promise<TaskSubmissionPlan> {

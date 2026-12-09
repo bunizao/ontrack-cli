@@ -18,8 +18,17 @@ import { findOperation, runOperation, type Operation } from "@bunizao/cli-kit/op
 import * as z from "zod";
 
 import type { OnTrackService } from "../application-core.js";
-import { ontrackCatalog, projectId } from "../operations.js";
 import { CliError } from "../errors.js";
+import { sliceTaskSheetMarkdown, splitAndCleanPages, type TaskReadSliceOptions } from "../markdown-slice.js";
+import { ontrackCatalog, projectId } from "../operations.js";
+import {
+  serializeMcpChat,
+  serializeMcpChats,
+  serializeMcpTask,
+  serializeMcpTasks,
+  serializeMcpUnit,
+  stripNullDefaults,
+} from "../serialize.js";
 import type { KeeperStatus } from "../session-keeper.js";
 import type { TaskDefinition, Unit } from "../types.js";
 import { CachedWorkerService, type WaitUntil, type WorkerReadCache } from "./cache.js";
@@ -66,6 +75,35 @@ interface ToolRegistry {
   readonly byName: ReadonlyMap<string, CompiledTool>;
 }
 
+interface TaskSheetToolInput {
+  readonly unit: string;
+  readonly task: string;
+  readonly outline?: boolean | undefined;
+  readonly section?: string | undefined;
+  readonly pages?: string | undefined;
+}
+
+function mcpSchemaFor(name: (typeof CATALOG_TOOLS)[number], base: z.ZodObject): z.ZodObject {
+  if (name === "task_sheet") {
+    return base.extend({
+      outline: z.boolean().optional().describe("Return section outline only"),
+      section: z.string().min(1).optional().describe("Return matching section(s) only"),
+      pages: z.string().min(1).optional().describe("Page number or range, e.g. 1-3"),
+    });
+  }
+  if (name === "chats") {
+    return base.extend({
+      unread_only: z.boolean().optional().describe("Keep only tasks with unread comments"),
+    });
+  }
+  if (name === "chat") {
+    return base.extend({
+      limit: z.number().int().min(1).optional().describe("Return only the most recent N comments"),
+    });
+  }
+  return base;
+}
+
 function findCachedTaskDef(unit: Unit, reference: string): TaskDefinition | undefined {
   const normalized = reference.trim().toLowerCase();
   const byAbbr = unit.task_definitions.find((candidate) => candidate.abbreviation.toLowerCase() === normalized);
@@ -84,14 +122,50 @@ function cacheBinding(service: OnTrackService): { readonly cache: WorkerReadCach
   return undefined;
 }
 
-function executeTaskSheet(context: ToolContext, input: { readonly unit: string; readonly task: string }): Promise<CallToolResult> {
+function sliceOptionsFrom(input: TaskSheetToolInput): TaskReadSliceOptions | undefined {
+  if (input.outline === undefined && input.section === undefined && input.pages === undefined) return undefined;
+  return {
+    ...(input.outline !== undefined ? { outline: input.outline } : {}),
+    ...(input.section !== undefined ? { section: input.section } : {}),
+    ...(input.pages !== undefined ? { pages: input.pages } : {}),
+  };
+}
+
+function renderTaskSheetResult(
+  sheet: Record<string, unknown>,
+  content: CallToolResult["content"],
+  sliceOpts: TaskReadSliceOptions | undefined,
+  markdown?: string,
+  pageTexts?: readonly string[],
+  paginated?: boolean,
+): CallToolResult {
+  if (sliceOpts && markdown !== undefined) {
+    const sliced = sliceTaskSheetMarkdown(markdown, sliceOpts, {
+      title: typeof sheet.name === "string" ? sheet.name : undefined,
+      pages: paginated === true ? pageTexts?.length : undefined,
+      pageTexts: paginated === true ? pageTexts : undefined,
+      hasWrapperTitle: false,
+      paginated: paginated === true,
+    });
+    return { content: [{ type: "text", text: JSON.stringify(sheet) }, { type: "text", text: sliced }] };
+  }
+  return { content: [{ type: "text", text: JSON.stringify(sheet) }, ...content] };
+}
+
+function executeTaskSheet(context: ToolContext, input: TaskSheetToolInput): Promise<CallToolResult> {
   return guarded(async () => {
+    const sliceOpts = sliceOptionsFrom(input);
+    if (sliceOpts?.outline && (sliceOpts.section || sliceOpts.pages)) {
+      throw new CliError("usage", "--outline cannot be combined with --section or --pages.");
+    }
     const service = await context.service();
     const resolvedProjectId = await projectId(service, input.unit);
     const binding = cacheBinding(service);
     const nsGen = binding?.cache.namespaceGeneration(binding.namespace);
 
     // Zero-RTT fast path when both unit metadata and converted task-sheet Markdown are cached.
+    // If `pages` was requested on a legacy cached entry with unknown pagination state (`paginated === undefined`),
+    // fall through to reconvert once so raw converter page boundaries are checked accurately.
     if (binding && context.ai) {
       const knownUnitId = service instanceof CachedWorkerService
         ? await service.resolveKnownUnitId(resolvedProjectId)
@@ -101,7 +175,8 @@ function executeTaskSheet(context: ToolContext, input: { readonly unit: string; 
         const definition = cachedUnit ? findCachedTaskDef(cachedUnit, input.task) : undefined;
         if (cachedUnit && definition && definition.has_task_sheet !== false) {
           const cachedSheet = await binding.cache.getTaskSheet(binding.namespace, cachedUnit.id, definition.id);
-          if (cachedSheet && cachedSheet.verifiedProjects.includes(resolvedProjectId)) {
+          const needsPageProbe = Boolean(sliceOpts?.pages) && cachedSheet?.paginated === undefined;
+          if (cachedSheet && cachedSheet.verifiedProjects.includes(resolvedProjectId) && !needsPageProbe) {
             const sheet = {
               project_id: resolvedProjectId,
               unit_id: cachedUnit.id,
@@ -109,7 +184,14 @@ function executeTaskSheet(context: ToolContext, input: { readonly unit: string; 
               task: definition.abbreviation,
               name: `${cachedUnit.code}-${definition.abbreviation}.pdf`,
             };
-            return { content: [{ type: "text", text: JSON.stringify(sheet, null, 2) }, ...cachedSheet.content] };
+            return renderTaskSheetResult(
+              sheet,
+              cachedSheet.content,
+              sliceOpts,
+              cachedSheet.markdown,
+              cachedSheet.pageTexts,
+              cachedSheet.paginated,
+            );
           }
         }
       }
@@ -118,28 +200,88 @@ function executeTaskSheet(context: ToolContext, input: { readonly unit: string; 
     const { unit_code: _unitCode, ...sheet } = await service.taskSheetMeta(resolvedProjectId, input.task);
     if (binding && context.ai && binding.service.canUseCache()) {
       const cachedSheet = await binding.cache.getTaskSheet(binding.namespace, sheet.unit_id, sheet.task_definition_id);
-      if (cachedSheet) {
+      const needsPageProbe = Boolean(sliceOpts?.pages) && cachedSheet?.paginated === undefined;
+      if (cachedSheet && !needsPageProbe) {
         if (!cachedSheet.verifiedProjects.includes(resolvedProjectId) && await binding.service.canPopulateCache()) {
           binding.cache.setTaskSheet(binding.namespace, sheet.unit_id, sheet.task_definition_id, {
             content: cachedSheet.content,
+            markdown: cachedSheet.markdown,
+            pageTexts: cachedSheet.pageTexts,
+            paginated: cachedSheet.paginated,
             verifiedProjects: [...cachedSheet.verifiedProjects, resolvedProjectId],
           }, context.waitUntil, nsGen);
         }
-        return { content: [{ type: "text", text: JSON.stringify(sheet, null, 2) }, ...cachedSheet.content] };
+        return renderTaskSheetResult(
+          sheet,
+          cachedSheet.content,
+          sliceOpts,
+          cachedSheet.markdown,
+          cachedSheet.pageTexts,
+          cachedSheet.paginated,
+        );
       }
     }
 
     const download = await service.downloadValidatedTaskSheet(sheet.unit_id, sheet.task_definition_id, sheet.task);
-    const file = await fileContent({ name: sheet.name, mimeType: "application/pdf", bytes: download.bytes }, { ai: context.ai });
+    // Capture raw converter Markdown BEFORE fileContent can strip `<!-- PAGE_BREAK -->` comments.
+    let rawAiMarkdown: string | undefined;
+    const capturingAi: MarkdownConverter | undefined = context.ai
+      ? {
+          async toMarkdown(inputFile, options) {
+            const result = await context.ai!.toMarkdown(inputFile, options);
+            if (result.format !== "error" && typeof result.data === "string") {
+              rawAiMarkdown = result.data;
+            }
+            return result;
+          },
+        }
+      : undefined;
+    const file = await fileContent({ name: sheet.name, mimeType: "application/pdf", bytes: download.bytes }, { ai: capturingAi });
+    let normalizedContent = file.content;
+    let cleanedMarkdown: string | undefined;
+    let pageTexts: readonly string[] | undefined;
+    let paginated: boolean | undefined;
+
+    if (file.kind === "markdown" && file.content[0]?.type === "text") {
+      const split = splitAndCleanPages(rawAiMarkdown ?? file.content[0].text);
+      if (split.markdown) {
+        cleanedMarkdown = split.markdown;
+        paginated = split.hasPageBoundaries;
+        pageTexts = split.hasPageBoundaries ? split.pageTexts : undefined;
+        normalizedContent = [{ type: "text", text: split.markdown }, ...file.content.slice(1)];
+      }
+    }
+
     if (binding && file.kind !== "link" && await binding.service.canPopulateCache()) {
       binding.cache.setTaskSheet(binding.namespace, sheet.unit_id, sheet.task_definition_id, {
-        content: file.content,
+        content: normalizedContent,
+        markdown: cleanedMarkdown,
+        pageTexts,
+        paginated,
         verifiedProjects: [resolvedProjectId],
       }, context.waitUntil, nsGen);
     }
-    const note = file.kind === "link" ? { hint: `Run \`ontrack tasks read ${input.unit} ${sheet.task}\` locally to read it.` } : {};
-    return { content: [{ type: "text", text: JSON.stringify({ ...sheet, ...note }, null, 2) }, ...file.content] };
+
+    if (file.kind === "link") {
+      const note = { hint: `Run \`ontrack tasks read ${input.unit} ${sheet.task}\` locally to read it.` };
+      return { content: [{ type: "text", text: JSON.stringify({ ...sheet, ...note }) }, ...normalizedContent] };
+    }
+    return renderTaskSheetResult(sheet, normalizedContent, sliceOpts, cleanedMarkdown, pageTexts, paginated);
   });
+}
+
+function serializeCatalogOutput(name: string, output: unknown, input: Record<string, unknown>): unknown {
+  if (name === "unit") return serializeMcpUnit(output);
+  if (name === "tasks") return serializeMcpTasks(output);
+  if (name === "task") return serializeMcpTask(output);
+  if (name === "chats") {
+    return serializeMcpChats(output, { unreadOnly: input.unread_only === true });
+  }
+  if (name === "chat") {
+    const limit = typeof input.limit === "number" ? input.limit : undefined;
+    return serializeMcpChat(output, limit === undefined ? undefined : { limit });
+  }
+  return stripNullDefaults(output);
 }
 
 function executeCatalogOperation(
@@ -147,7 +289,12 @@ function executeCatalogOperation(
   context: ToolContext,
   input: Record<string, unknown>,
 ): Promise<CallToolResult> {
-  return run(async () => runOperation(operation, await context.service(), input ?? {}));
+  return run(async () => {
+    const service = await context.service();
+    const { unread_only: _unreadOnly, limit: _limit, ...operationInput } = input ?? {};
+    const output = await runOperation(operation, service, operationInput);
+    return serializeCatalogOutput(operation.name, output, input ?? {});
+  });
 }
 
 function compileInputSchema(schema: z.ZodObject): Record<string, unknown> {
@@ -156,7 +303,7 @@ function compileInputSchema(schema: z.ZodObject): Record<string, unknown> {
     return { type: "object", properties: {} };
   }
   const raw = z.toJSONSchema(schema, { target: "draft-7", io: "input" }) as Record<string, unknown>;
-  const { additionalProperties: _drop, ...cleaned } = raw;
+  const { $schema: _schema, additionalProperties: _drop, ...cleaned } = raw;
   return cleaned;
 }
 
@@ -169,7 +316,7 @@ function getToolRegistry(): ToolRegistry {
 
   for (const name of CATALOG_TOOLS) {
     const operation = findOperation(ontrackCatalog, name)!;
-    const schema = operation.input as z.ZodObject;
+    const schema = mcpSchemaFor(name, operation.input as z.ZodObject);
     if (name === "task_sheet") {
       const descriptor: CompiledToolDescriptor = {
         name,
@@ -182,7 +329,7 @@ function getToolRegistry(): ToolRegistry {
       byName.set(name, {
         descriptor,
         schema,
-        execute: (context, input) => executeTaskSheet(context, input as { readonly unit: string; readonly task: string }),
+        execute: (context, input) => executeTaskSheet(context, input as unknown as TaskSheetToolInput),
       });
       continue;
     }
@@ -226,16 +373,17 @@ export function createOnTrackMcpServer(context: ToolContext): McpServer {
   const server = new McpServer({ name: "ontrack", version: context.version });
 
   for (const name of CATALOG_TOOLS) {
+    const operation = findOperation(ontrackCatalog, name)!;
+    const schema = mcpSchemaFor(name, operation.input as z.ZodObject);
     if (name === "task_sheet") {
       server.registerTool("task_sheet", {
         description: "One task's task sheet (the PDF brief: what to do, what to submit, how it is checked) as Markdown.",
-        inputSchema: (findOperation(ontrackCatalog, "task_sheet")!.input as z.ZodObject<{ unit: z.ZodString; task: z.ZodString }>).shape,
+        inputSchema: schema.shape,
         annotations: readOnly,
-      }, (input) => executeTaskSheet(context, input));
+      }, (input: Record<string, unknown>) => executeTaskSheet(context, input as unknown as TaskSheetToolInput));
       continue;
     }
-    const operation = findOperation(ontrackCatalog, name)!;
-    const shape = (operation.input as z.ZodObject).shape;
+    const shape = schema.shape;
     server.registerTool(name, {
       description: operation.what,
       ...(Object.keys(shape).length ? { inputSchema: shape } : {}),
@@ -411,7 +559,7 @@ export async function handleStatelessMcpRequest(request: Request, context: ToolC
 }
 
 function run(action: () => Promise<unknown>): Promise<CallToolResult> {
-  return guarded(async () => ({ content: [{ type: "text", text: JSON.stringify(await action(), null, 2) }] }));
+  return guarded(async () => ({ content: [{ type: "text", text: JSON.stringify(await action()) }] }));
 }
 
 async function guarded(action: () => Promise<CallToolResult>): Promise<CallToolResult> {

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 
 import { decodeProject, decodeProjectSummaries, decodeUnit, encodeProject, encodeProjectSummaries, encodeUnit } from "./cache-codec.js";
 import type { Environment } from "./config.js";
+import { assemblePagedMarkdown, cleanExtractedMarkdown, splitAndCleanPages } from "./markdown-slice.js";
 import type { Project, ProjectSummary, Unit } from "./types.js";
 
 // Lightweight zero-DB flat-file cache for converted task-sheet Markdown,
@@ -26,6 +27,9 @@ export interface CachedSheet {
   readonly fresh: boolean;
   readonly pages: number;
   readonly markdown: string;
+  readonly pageRanges?: readonly (readonly [number, number])[];
+  /** True when reliable page boundaries exist; false when converter emitted none; undefined on legacy pre-pagination caches. */
+  readonly paginated?: boolean;
   readonly etag?: string;
   readonly lastModified?: string;
   readonly verifiedProjects: readonly number[];
@@ -34,6 +38,7 @@ export interface CachedSheet {
 export interface SheetCacheWrite {
   readonly pages: number;
   readonly markdown: string;
+  readonly pageRanges?: readonly (readonly [number, number])[] | undefined;
   readonly etag?: string | null | undefined;
   readonly lastModified?: string | null | undefined;
   readonly verifiedProjects?: readonly number[];
@@ -71,6 +76,23 @@ async function atomicWrite(path: string, content: string): Promise<void> {
   } catch {
     await rm(tmp, { force: true }).catch(() => undefined);
   }
+}
+
+function normalizeLegacyCachedSheet(raw: string, expectedPages?: number): {
+  readonly markdown: string;
+  readonly pageRanges: readonly (readonly [number, number])[];
+  readonly hasPageBoundaries: boolean;
+} | undefined {
+  const titleMatch = /^(#\s+[^\n]+)\n\n([\s\S]*)$/u.exec(raw);
+  if (titleMatch) {
+    const heading = cleanExtractedMarkdown(titleMatch[1]!).replace(/\s+/gu, " ");
+    const split = splitAndCleanPages(titleMatch[2]!, { expectedPages });
+    if (!split.markdown) return undefined;
+    return { ...assemblePagedMarkdown(`${heading}\n\n`, split.pageTexts), hasPageBoundaries: split.hasPageBoundaries };
+  }
+  const split = splitAndCleanPages(raw, { expectedPages });
+  if (!split.markdown) return undefined;
+  return { ...assemblePagedMarkdown("", split.pageTexts), hasPageBoundaries: split.hasPageBoundaries };
 }
 
 export async function clearReadCache(cacheDir: string): Promise<void> {
@@ -193,6 +215,8 @@ export class ReadCache {
         readonly fetchedAt?: unknown;
         readonly epoch?: unknown;
         readonly pages?: unknown;
+        readonly cleaned?: unknown;
+        readonly pageRanges?: unknown;
         readonly etag?: unknown;
         readonly lastModified?: unknown;
         readonly verifiedProjects?: unknown;
@@ -206,8 +230,8 @@ export class ReadCache {
       ) {
         return undefined;
       }
-      const markdown = content.slice(newline + 1);
-      if (!markdown) return undefined;
+      const rawMarkdown = content.slice(newline + 1);
+      if (!rawMarkdown) return undefined;
       const age = this.#now() - meta.fetchedAt;
       const fresh = age >= 0 && age <= SHEET_TTL_MS;
       const etag = typeof meta.etag === "string" && meta.etag ? meta.etag : undefined;
@@ -217,10 +241,39 @@ export class ReadCache {
       const verifiedProjects = Array.isArray(meta.verifiedProjects)
         ? meta.verifiedProjects.filter((value): value is number => typeof value === "number")
         : [];
+      let markdown = rawMarkdown;
+      let pageRanges: readonly (readonly [number, number])[] | undefined;
+      let paginated: boolean | undefined;
+      if (meta.cleaned === true) {
+        pageRanges = Array.isArray(meta.pageRanges)
+          ? meta.pageRanges.filter(
+              (range): range is readonly [number, number] =>
+                Array.isArray(range)
+                && range.length === 2
+                && typeof range[0] === "number"
+                && typeof range[1] === "number"
+                && range[0] >= 0
+                && range[1] >= range[0]
+                && range[1] <= markdown.length,
+            )
+          : undefined;
+        paginated = meta.pages <= 1 || (pageRanges !== undefined && pageRanges.length > 1) ? true : undefined;
+      } else {
+        // Lazily upgrade legacy pre-cleaned sheet cache files in place without forcing a network re-download.
+        const upgraded = normalizeLegacyCachedSheet(rawMarkdown, meta.pages);
+        if (!upgraded) return undefined;
+        markdown = upgraded.markdown;
+        pageRanges = upgraded.pageRanges;
+        // Multi-page legacy cache files without explicit page-break markers lack reliable pagination metadata;
+        // leave `paginated: undefined` so `--pages` triggers a fresh reconversion instead of failing or serving unsplit text.
+        paginated = meta.pages <= 1 || upgraded.hasPageBoundaries ? true : undefined;
+      }
       return {
         fresh,
         pages: meta.pages,
         markdown,
+        ...(pageRanges && pageRanges.length > 0 ? { pageRanges } : {}),
+        ...(paginated !== undefined ? { paginated } : {}),
         ...(etag ? { etag } : {}),
         ...(lastModified ? { lastModified } : {}),
         verifiedProjects,
@@ -247,6 +300,8 @@ export class ReadCache {
       fetchedAt: this.#now(),
       epoch,
       pages: entry.pages,
+      cleaned: true,
+      ...(entry.pageRanges?.length ? { pageRanges: entry.pageRanges } : {}),
       ...(entry.etag ? { etag: entry.etag } : {}),
       ...(entry.lastModified ? { lastModified: entry.lastModified } : {}),
       ...(entry.verifiedProjects?.length ? { verifiedProjects: [...new Set(entry.verifiedProjects)] } : {}),

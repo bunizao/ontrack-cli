@@ -632,3 +632,43 @@ export async function test_interactive_task_picker_pins_resolved_project_id_for_
     assert.equal(mutationCall?.args[0], 202, `${argv.join(" ")} must target pinned project 202, never re-resolved 303`);
   }
 }
+
+export async function test_cli_compact_flag_commands_json_and_task_read_slicing(): Promise<void> {
+  const { app, calls } = fakeApplication();
+  const commands = await executeCli(["commands", "--json"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(commands.exitCode, 0, commands.stderr);
+  assert.equal(commands.stdout.includes("\n  "), false, "commands --json must emit compact single-line JSON");
+  assert.equal((JSON.parse(commands.stdout) as { name: string }).name, "ontrack");
+
+  const richApp: CliApplication = {
+    ...app,
+    project: async () => ({
+      project: { id: 7, unit: { id: 9, code: "FIT1045", name: "Algorithms", my_role: null }, target_grade: 3, compile_portfolio: false, tasks: [{ id: 1, task_definition_id: 2, times_assessed: 2 }] },
+      unit: { summary: { id: 9, code: "FIT1045", name: "Algorithms", my_role: null }, description: null, task_definitions: [{ id: 2, abbreviation: "1.1" }] },
+      tasks: [{ id: 1, task_definition_id: 2, abbreviation: "1.1", name: "Intro", status: "complete", status_label: "Complete", due_date: "2026-08-01", deadline: "2026-08-01", grade: null, grade_label: "-", extensions: 0, quality_pts: -1, is_overdue: false, is_discuss_overdue: false }],
+    }),
+  };
+  const compactUnit = await executeCli(["courses", "show", "7", "--json", "--compact"], dependencies(richApp, { version: "1.0.0" }));
+  assert.equal(compactUnit.exitCode, 0, compactUnit.stderr);
+  assert.equal(compactUnit.stdout.includes("\n  "), false, "--compact must emit single-line JSON");
+  const parsed = JSON.parse(compactUnit.stdout) as { project: Record<string, unknown>; unit: Record<string, unknown>; tasks: Array<Record<string, unknown>> };
+  assert.equal("tasks" in parsed.project, false);
+  assert.equal("task_definitions" in parsed.unit, false);
+  assert.equal(parsed.tasks[0]?.times_assessed, 2);
+  assert.equal("grade_label" in parsed.tasks[0]!, false);
+  assert.equal(parsed.tasks[0]?.due_date, "2026-08-01");
+  assert.equal(parsed.tasks[0]?.deadline, "2026-08-01");
+
+  const outline = await executeCli(["tasks", "read", "7", "1.1", "--outline"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(outline.exitCode, 0, outline.stderr);
+  assert.deepEqual(calls.at(-1), { name: "taskRead", args: [7, "1.1", { outline: true }] });
+
+  const sliced = await executeCli(["tasks", "read", "7", "1.1", "--section", "Grading", "--pages", "1-2"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(sliced.exitCode, 0, sliced.stderr);
+  assert.deepEqual(calls.at(-1), { name: "taskRead", args: [7, "1.1", { section: "Grading", pages: "1-2" }] });
+
+  calls.length = 0;
+  const conflicting = await executeCli(["tasks", "read", "7", "1.1", "--outline", "--section", "Grading"], dependencies(app, { version: "1.0.0" }));
+  assert.equal(conflicting.exitCode, 2);
+  assert.equal(calls.length, 0, "conflicting --outline and --section must fail before calling application");
+}
