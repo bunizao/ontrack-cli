@@ -1,6 +1,6 @@
 # ontrack commands
 
-Generated from `ontrack commands --json` for version 0.7.0.
+Generated from `ontrack commands --json` for version 0.7.1.
 
 | Command | Description | Arguments | Options | Mutating |
 | --- | --- | --- | --- | --- |
