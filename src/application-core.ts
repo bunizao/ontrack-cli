@@ -4,8 +4,9 @@ import type { OnTrackClient } from "./ontrack.js";
 import { buildProjectSnapshot, type ProjectSnapshot, type TaskRow } from "./project-snapshot.js";
 import { projectSummaryToJson, roleToJson, snapshotToJson, userToJson } from "./serialize.js";
 import { writableTaskState, type WritableTaskState } from "./status.js";
+import { submissionType, type TaskSubmissionOptions, type TaskSubmissionPlan } from "./submission.js";
 import type { Clock } from "./time.js";
-import type { Project, ProjectSummary, TaskComment, TaskDefinition, Unit, UserView } from "./types.js";
+import type { PreparedUpload, Project, ProjectSummary, TaskComment, TaskDefinition, Unit, UploadRequirement, UserView } from "./types.js";
 
 // What the CLI and the remote MCP Worker share: reads and small writes on OnTrack,
 // with no file system. Runtime-neutral, checked by tsconfig.core.json.
@@ -30,6 +31,23 @@ export interface TaskSheet {
   readonly name: string;
   readonly bytes: Uint8Array;
 }
+
+/** A task's resources or a unit's resource archive: staff-provided files, as bytes with a name. */
+export interface ResourceFile {
+  readonly project_id: number;
+  readonly unit_id: number;
+  readonly task_definition_id?: number;
+  readonly task?: string;
+  readonly name: string;
+  readonly bytes: Uint8Array;
+  readonly content_type?: string;
+}
+
+/**
+ * Reads the files a submission uploads, in the order of the task's upload requirements. Only a
+ * host with a file system has one: the CLI passes `prepareUploads`, a Worker passes nothing.
+ */
+export type UploadReader = (paths: readonly string[], requirements: readonly UploadRequirement[]) => Promise<PreparedUpload[]>;
 
 export interface ChatSendConfirmation {
   readonly projectId: number;
@@ -137,6 +155,7 @@ export class OnTrackService {
     protected readonly sessionState: SessionState,
     protected readonly client: OnTrackClient,
     protected readonly clock: Clock,
+    protected readonly readUploads?: UploadReader,
   ) {}
 
   async resolveProjectTarget(reference: string, options?: { readonly live?: boolean }): Promise<ResolvedProject> {
@@ -382,6 +401,83 @@ export class OnTrackService {
       task: selected.abbreviation,
       name: `${snapshot.unit.code}-${selected.abbreviation}.pdf`,
       bytes: download.bytes,
+    };
+  }
+
+  /** The files staff attached to one task, as OnTrack serves them (usually a zip). */
+  async taskResources(projectId: number, task: string): Promise<ResourceFile> {
+    const snapshot = await this.snapshot(projectId);
+    const selected = selectedDownloadTask(snapshot, task);
+    if (selected.definition.has_task_resources === false) {
+      throw new CliError("upstream_api", `Task ${selected.abbreviation} has no resources.`);
+    }
+    const download = await this.client.downloadTaskResources(snapshot.unit.id, selected.definition.id);
+    if (placeholderFile(download.filename)) throw new CliError("upstream_api", `Task ${selected.abbreviation} has no resources.`);
+    return {
+      project_id: projectId,
+      unit_id: snapshot.unit.id,
+      task_definition_id: selected.definition.id,
+      task: selected.abbreviation,
+      name: download.filename ?? `${snapshot.unit.code}-${selected.abbreviation}-resources.zip`,
+      bytes: download.bytes,
+      ...(download.contentType ? { content_type: download.contentType } : {}),
+    };
+  }
+
+  /** Every task sheet and resource of a unit, as the zip archive OnTrack builds. */
+  async unitResources(projectId: number): Promise<ResourceFile> {
+    const archive = await this.client.downloadProjectResources(projectId);
+    return {
+      project_id: archive.projectId,
+      unit_id: archive.unitId,
+      name: `ontrack-resources-${archive.projectId}.zip`,
+      bytes: archive.bytes,
+      content_type: "application/zip",
+    };
+  }
+
+  /** Read and check the files for a submission without sending anything. */
+  async prepareTaskSubmission(projectId: number, task: string, options: TaskSubmissionOptions): Promise<TaskSubmissionPlan> {
+    if (!this.readUploads) {
+      throw new CliError("usage", "Submitting needs local files; run it on the machine that holds them.");
+    }
+    const type = submissionType(options.type);
+    const snapshot = await this.snapshot(projectId, { live: true });
+    const selected = selectedTask(snapshot, task);
+    const uploads = await this.readUploads(options.files, selected.definition.upload_requirements);
+    return {
+      projectId,
+      taskDefinitionId: selected.definition.id,
+      task: selected.definition.abbreviation,
+      previousStatus: selected.row.status,
+      type,
+      acceptTiiEula: options.acceptTiiEula ?? false,
+      ...(options.comment === undefined ? {} : { comment: options.comment }),
+      uploads,
+    };
+  }
+
+  async submitTask(plan: TaskSubmissionPlan): Promise<unknown> {
+    const updated = await this.client.submitTask(
+      plan.projectId,
+      plan.taskDefinitionId,
+      plan.uploads,
+      plan.comment === undefined
+        ? { type: plan.type, acceptTiiEula: plan.acceptTiiEula }
+        : { type: plan.type, comment: plan.comment, acceptTiiEula: plan.acceptTiiEula },
+    );
+    if (updated.task_definition_id !== plan.taskDefinitionId || updated.status !== plan.type) {
+      throw new CliError("upstream_contract", `OnTrack did not accept task ${plan.task} as ${plan.type}`);
+    }
+    await this.onProjectMutated(plan.projectId, plan.taskDefinitionId);
+    return {
+      project_id: plan.projectId,
+      task_definition_id: plan.taskDefinitionId,
+      task: plan.task,
+      previous_status: plan.previousStatus,
+      status: updated.status,
+      submission_type: plan.type,
+      processing_async: true,
     };
   }
 

@@ -95,7 +95,9 @@ OnTrack keeps one renewal token per user, so the Worker and this CLI share it. W
 
 ## Use it from code
 
-`import { OnTrackClient, OnTrackService, ontrackCatalog, signInToOnTrack } from "ontrack/core"` works in Node, Bun and Cloudflare Workers. `ontrackCatalog` lists every action with its input schema and a handler that takes an `OnTrackService`; `signInToOnTrack` signs in through Okta over plain HTTP. Downloads and submissions need a filesystem and stay in the CLI.
+`import { OnTrackClient, OnTrackService, ontrackCatalog, signInToOnTrack } from "ontrack/core"` works in Node, Bun and Cloudflare Workers. `ontrackCatalog` lists every action with its input schema and a handler that takes an `OnTrackService`; `signInToOnTrack` signs in through Okta over plain HTTP. Downloads (`task_sheet`, `task_files`, `unit_files`) return bytes for the host to save. `submit` reads local files, so it runs only on a service that was given an upload reader.
+
+`import { signIn, openService } from "ontrack/sign-in"` is the Node half. `signIn` runs the chain `ontrack auth login` runs (browser cookies, Okta, a CLI-owned Chromium) and shares the CLI's session cache. `openService` returns an `OnTrackService` that renews its own session and reads local files, so every Operation runs on it, `submit` included.
 
 ## Contributing
 

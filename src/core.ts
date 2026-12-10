@@ -1,9 +1,10 @@
 // The runtime-neutral OnTrack package, published as `ontrack/core` for unicorn and other Workers
 // and Node programs (unicorn ADR-0054): the client, the shared service, the Operation catalog
 // and the Okta sign-in that needs no browser. Nothing here imports Node; tsconfig.core.json checks.
+// The browser sign-in and the local file reader a submission needs are Node-only: `ontrack/sign-in`.
 export { OnTrackClient, type AuthMethod, type ProjectResourcesArchive } from "./ontrack.js";
 export { HttpClient, type AccessCredentials, type DownloadResponse, type HttpClientOptions } from "./http.js";
-export { OnTrackService, type SessionState, type SessionView, type TaskSheet } from "./application-core.js";
+export { OnTrackService, type ResourceFile, type SessionState, type SessionView, type TaskSheet, type UploadReader } from "./application-core.js";
 export { createClock, type Clock } from "./time.js";
 export { CliError as OnTrackError } from "./errors.js";
 export { ontrackCatalog, ONTRACK_OPERATIONS, projectId } from "./operations.js";

@@ -1,4 +1,4 @@
-import { isPdf, OnTrackService, placeholderFile, selectedDownloadTask, selectedTask, taskSheetTask, type SessionState } from "./application-core.js";
+import { isPdf, OnTrackService, placeholderFile, selectedDownloadTask, taskSheetTask, type SessionState } from "./application-core.js";
 import type { CliApplication } from "./cli-app.js";
 import type { OnTrackClient } from "./ontrack.js";
 import { assertOutputAvailable, writeDownloadedFile, writeResourceArchive } from "./resources.js";
@@ -7,7 +7,6 @@ import { sliceTaskSheetMarkdown, type TaskReadSliceOptions } from "./markdown-sl
 import type { ReadCache, SheetCacheWrite } from "./read-cache.js";
 import { projectSummaryToJson } from "./serialize.js";
 import type { Clock } from "./time.js";
-import { submissionType, type TaskSubmissionOptions, type TaskSubmissionPlan } from "./submission.js";
 import type { Project, ProjectSummary, TaskComment, TaskDefinition, Unit } from "./types.js";
 import { prepareUploads } from "./uploads.js";
 
@@ -55,7 +54,7 @@ export class OnTrackApplication extends OnTrackService implements CliApplication
     private readonly signal?: AbortSignal,
     options?: OnTrackApplicationOptions,
   ) {
-    super(sessionState, client, clock);
+    super(sessionState, client, clock, (paths, requirements) => prepareUploads(paths, requirements, signal));
     this.cache = options?.cache;
     this.fresh = options?.fresh === true;
     this.initialBaseUrl = sessionState.current.baseUrl;
@@ -495,47 +494,6 @@ export class OnTrackApplication extends OnTrackService implements CliApplication
       document.markdown,
       document.pageTexts,
     );
-  }
-
-  async prepareTaskSubmission(projectId: number, task: string, options: TaskSubmissionOptions): Promise<TaskSubmissionPlan> {
-    const type = submissionType(options.type);
-    const snapshot = await this.snapshot(projectId, { live: true });
-    const selected = selectedTask(snapshot, task);
-    const uploads = await prepareUploads(options.files, selected.definition.upload_requirements, this.signal);
-    return {
-      projectId,
-      taskDefinitionId: selected.definition.id,
-      task: selected.definition.abbreviation,
-      previousStatus: selected.row.status,
-      type,
-      acceptTiiEula: options.acceptTiiEula ?? false,
-      ...(options.comment === undefined ? {} : { comment: options.comment }),
-      uploads,
-    };
-  }
-
-  async submitTask(plan: TaskSubmissionPlan): Promise<unknown> {
-    const updated = await this.client.submitTask(
-      plan.projectId,
-      plan.taskDefinitionId,
-      plan.uploads,
-      plan.comment === undefined
-        ? { type: plan.type, acceptTiiEula: plan.acceptTiiEula }
-        : { type: plan.type, comment: plan.comment, acceptTiiEula: plan.acceptTiiEula },
-    );
-    if (updated.task_definition_id !== plan.taskDefinitionId || updated.status !== plan.type) {
-      throw new CliError("upstream_contract", `OnTrack did not accept task ${plan.task} as ${plan.type}`);
-    }
-    await this.onProjectMutated(plan.projectId, plan.taskDefinitionId);
-    return {
-      project_id: plan.projectId,
-      task_definition_id: plan.taskDefinitionId,
-      task: plan.task,
-      previous_status: plan.previousStatus,
-      status: updated.status,
-      submission_type: plan.type,
-      processing_async: true,
-    };
   }
 
   private async validatedTaskSheet(
