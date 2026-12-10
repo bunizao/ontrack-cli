@@ -100,8 +100,28 @@ export async function test_task_files_returns_the_resource_bytes_with_a_name(): 
 }
 
 export async function test_sign_in_entry_exports_the_node_sign_in_chain(): Promise<void> {
-  for (const name of ["loginAuthenticatedSession", "resolveAuthenticatedSession", "revokeStoredSession", "resolveConfigPaths", "prepareUploads"] as const) {
+  for (const name of ["signIn", "signOut", "openService", "loginAuthenticatedSession", "resolveAuthenticatedSession", "revokeStoredSession", "resolveConfigPaths", "prepareUploads"] as const) {
     assert.equal(typeof signIn[name], "function", name);
+  }
+}
+
+export async function test_open_service_runs_the_catalog_from_environment_credentials(): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "ontrack-open-service-"));
+  try {
+    const requests: Request[] = [];
+    const { service, session } = await signIn.openService({
+      baseUrl: BASE_URL,
+      env: { ONTRACK_CONFIG: join(directory, "config.yaml"), ONTRACK_USERNAME: "student", ONTRACK_TOKEN: "secret" },
+      homeDir: directory,
+      cwd: directory,
+      fetch: submissionFetch(requests),
+    });
+    assert.equal(session.provenance, "environment");
+    const units = ontrackCatalog.operations.find((op) => op.name === "units")!;
+    assert.deepEqual((await runOperation(units, service, {}) as Array<{ id: number }>).map((row) => row.id), [5183]);
+    assert.equal(requests[0]?.headers.get("auth-token") ?? requests[0]?.headers.get("Auth-Token"), "secret");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 }
 
