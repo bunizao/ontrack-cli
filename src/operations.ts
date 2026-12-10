@@ -1,13 +1,14 @@
 import { defineCatalog, type Catalog, type Operation } from "@bunizao/cli-kit/operations";
 import * as z from "zod";
 
-import type { OnTrackService, TaskSheet } from "./application-core.js";
+import type { OnTrackService, ResourceFile, TaskSheet } from "./application-core.js";
 import { writableTaskStates } from "./status.js";
+import { submissionTypes } from "./submission.js";
 
 // OnTrack's Operation catalog, published from `ontrack/core` (unicorn ADR-0054). Each handler
 // runs on an OnTrackService, which holds a signed-in OnTrackClient and runs in Node, Bun and
-// Workers. Downloads and submissions write or read local files, so they stay in the CLI's
-// OnTrackApplication for now.
+// Workers. Downloads come back as bytes for the host to save; `submit` reads local files, so it
+// only exists on a host whose service was given an upload reader (`ontrack/sign-in`).
 
 const unit = z.string().min(1).describe("Unit ID, code, or name");
 const task = z.string().min(1).describe("Task abbreviation or ID");
@@ -110,6 +111,66 @@ export const ONTRACK_OPERATIONS: readonly Operation<OnTrackService>[] = [
     input: z.object({ unit, task }),
     // The PDF itself: a host turns it into Markdown (the CLI with pdf.js, the Worker with Workers AI).
     run: async (service, input): Promise<TaskSheet> => service.taskSheet(await projectId(service, input.unit), input.task),
+  }),
+  operation({
+    name: "task_files",
+    title: "Task resources",
+    when: "the starter files or resources for a task",
+    what: "The files staff attached to one task, as bytes with their file name (usually a zip).",
+    command: "ontrack tasks get UNIT TASK --resources",
+    args: ["unit", "task"],
+    kind: "read",
+    input: z.object({ unit, task }),
+    run: async (service, input): Promise<ResourceFile> => service.taskResources(await projectId(service, input.unit), input.task),
+  }),
+  operation({
+    name: "unit_files",
+    title: "Unit resources",
+    when: "download everything for a unit",
+    what: "Every task sheet and resource of one unit as a zip archive, as bytes with its file name.",
+    command: "ontrack units get UNIT",
+    args: ["unit"],
+    kind: "read",
+    input: z.object({ unit }),
+    run: async (service, input): Promise<ResourceFile> => service.unitResources(await projectId(service, input.unit)),
+  }),
+  operation({
+    name: "submit",
+    title: "Submit a task",
+    when: "hand in a task (only when asked)",
+    what: "Upload one local file per upload requirement, in the task's order, and submit the task. With dry_run it checks the files and returns the plan without sending anything.",
+    command: "ontrack tasks submit UNIT TASK --file report.pdf",
+    args: ["unit", "task", "files"],
+    kind: "write",
+    needsLocalFilesystem: true,
+    input: z.object({
+      unit,
+      task,
+      files: z.array(z.string().min(1)).min(1).describe("Local file paths, one per upload requirement, in the task's order."),
+      type: z.enum(submissionTypes).default("ready_for_feedback").describe("What the submission asks for."),
+      comment: z.string().trim().min(1).optional().describe("A comment for the tutor, sent with the submission."),
+      accept_tii_eula: z.boolean().default(false).describe("Accept the Turnitin licence when the task requires it."),
+      dry_run: z.boolean().default(false).describe("Check the files and return the plan; send nothing."),
+    }),
+    run: async (service, input) => {
+      const plan = await service.prepareTaskSubmission(await projectId(service, input.unit, { live: true }), input.task, {
+        files: input.files,
+        type: input.type,
+        acceptTiiEula: input.accept_tii_eula,
+        ...(input.comment === undefined ? {} : { comment: input.comment }),
+      });
+      if (!input.dry_run) return service.submitTask(plan);
+      return {
+        action: "planned",
+        project_id: plan.projectId,
+        task_definition_id: plan.taskDefinitionId,
+        task: plan.task,
+        previous_status: plan.previousStatus,
+        submission_type: plan.type,
+        ...(plan.comment === undefined ? {} : { comment: plan.comment }),
+        uploads: plan.uploads.map((upload) => ({ requirement: upload.requirementName, type: upload.requirementType, name: upload.filename, bytes: upload.bytes.length })),
+      };
+    },
   }),
   operation({
     name: "chats",
