@@ -1,0 +1,38 @@
+{
+  "name": "ontrack-mcp",
+  "version": "0.1.0",
+  "description": "Deploy a private MCP server for OnTrack (Doubtfire) to your own Cloudflare account, with the ontrack CLI.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "ontrack-mcp": "index.js"
+  },
+  "files": [
+    "index.js"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "ontrack": ">=0.7.1 <1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bunizao/ontrack-cli.git",
+    "directory": "packages/ontrack-mcp"
+  },
+  "homepage": "https://github.com/bunizao/ontrack-cli#readme",
+  "bugs": {
+    "url": "https://github.com/bunizao/ontrack-cli/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ontrack",
+    "doubtfire"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
