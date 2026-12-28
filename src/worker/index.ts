@@ -25,6 +25,7 @@ import {
   type WaitUntil,
   type WorkerEpochCoordinator,
 } from "./cache.js";
+import { type AutoConnectEnv, autoConnectOption, autoConnectPolicy } from "./auto-connect.js";
 import { handleStatelessMcpRequest } from "./tools.js";
 
 const workerCache = new WorkerReadCache();
@@ -40,7 +41,7 @@ const ICON_TIMEOUT_MS = 1_500;
 // - /pair opens a pairing window and /status reports the session's expiries, both for
 //   `ontrack mcp` behind the OWNER_TOKEN bearer.
 
-export interface Env {
+export interface Env extends AutoConnectEnv {
   readonly SESSION_BROKER: DurableObjectNamespace<SessionBroker>;
   readonly OAUTH_KV: KVNamespace;
   readonly ONTRACK_ORIGIN: string;
@@ -300,6 +301,14 @@ function oauthProvider(env: Env, origin: string): OAuthProvider<Env> {
       return { props: { subject: OWNER }, audience: resource };
     },
   };
+  // Claude auto-connect (auto-connect.ts): on once AUTO_CONNECT_ISSUER and AUTO_CONNECT_EMAIL are set.
+  const autoConnect = autoConnectOption<Env, { subject: string }>(autoConnectPolicy(env), () => ({
+    userId: OWNER,
+    scope: [SCOPE],
+    props: { subject: OWNER },
+    accessTokenTTL: 60 * 60,
+  }));
+  if (autoConnect) options.enterpriseManagedAuthorization = autoConnect;
   // Registration is open by design (RFC 7591), so cap what an anonymous caller can fill KV with.
   options.clientRegistrationCallback = async () => {
     const clients = await getOAuthApi(options, env).listClients({ limit: MAX_REGISTERED_CLIENTS });
